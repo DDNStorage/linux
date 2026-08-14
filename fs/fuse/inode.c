@@ -528,7 +528,8 @@ static bool fuse_mapping_dirty(struct inode *inode)
 /*
  * With the writeback cache, writes may extend i_size locally, and stamp mtime
  * and ctime locally while their data is in the page cache.  The server knows
- * about none of it, so the cached values win.
+ * about none of it, so the cached values win.  Not under DLM, where the
+ * server is the authority; see fuse_attr_cache_mask().
  */
 u32 fuse_get_cache_mask(struct inode *inode)
 {
@@ -541,6 +542,50 @@ u32 fuse_get_cache_mask(struct inode *inode)
 		return STATX_MTIME | STATX_CTIME | STATX_SIZE;
 
 	return STATX_SIZE;
+}
+
+/*
+ * Which cached attributes survive a server reply.
+ *
+ * Without DLM this is fuse_get_cache_mask().  With DLM the server is the
+ * authority, since another node may have changed the file, except for what a
+ * write grant of this node covers:
+ *
+ *  - size, when the server reports less than i_size and the page holding
+ *    i_size - 1 is under a write grant.  A remote truncate revokes every
+ *    grant above its new size first, so the smaller size can only be our
+ *    unwritten extension.
+ *  - mtime and ctime, while a write grant exists and the cache is dirty.
+ *
+ * Must be called without fi->lock: the lock tree query sleeps.  @size_seen
+ * returns the i_size the decision was made on, for the caller to notice an
+ * extension claimed in the meantime under fi->lock.
+ */
+static u32 fuse_attr_cache_mask(struct inode *inode, struct fuse_attr *attr,
+				bool have_size, loff_t *size_seen)
+{
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	u32 cache_mask = fuse_get_cache_mask(inode);
+	loff_t size = i_size_read(inode);
+
+	*size_seen = size;
+
+	if (cache_mask || !fc->dlm || !fc->writeback_cache ||
+	    !S_ISREG(inode->i_mode))
+		return cache_mask;
+
+	if (!fuse_dlm_write_grant_exists(fi))
+		return cache_mask;
+
+	if (fuse_mapping_dirty(inode))
+		cache_mask |= STATX_MTIME | STATX_CTIME;
+
+	if (have_size && size > (loff_t) attr->size &&
+	    fuse_dlm_lock_is_held(fi, size - 1, 1, FUSE_PAGE_LOCK_WRITE))
+		cache_mask |= STATX_SIZE;
+
+	return cache_mask;
 }
 
 /*
@@ -577,18 +622,22 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	u32 cache_mask;
 	loff_t oldsize;
 	struct timespec64 old_mtime;
+	loff_t size_seen;
 	bool have_size = !sx || (sx->mask & STATX_SIZE);
 	bool have_mtime = !sx || (sx->mask & STATX_MTIME);
 	bool have_ctime = !sx || (sx->mask & STATX_CTIME);
 
-	spin_lock(&fi->lock);
+	cache_mask = fuse_attr_cache_mask(inode, attr, have_size, &size_seen);
 
+	spin_lock(&fi->lock);
 	/*
-	 * In case of writeback_cache enabled, writes update mtime, ctime and
-	 * may update i_size.  In these cases trust the cached value in the
-	 * inode.
+	 * The size decision was made on an i_size snapshot taken outside
+	 * fi->lock.  An extension claimed since predates nothing the server
+	 * saw, so keep the cached size and let the next reply decide.
 	 */
-	cache_mask = fuse_get_cache_mask(inode);
+	if (have_size && !(cache_mask & STATX_SIZE) &&
+	    inode->i_size != size_seen)
+		cache_mask |= STATX_SIZE;
 	if (cache_mask & STATX_SIZE)
 		attr->size = i_size_read(inode);
 
@@ -637,11 +686,13 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	spin_unlock(&fi->lock);
 
 	/*
-	 * Only do page cache invalidation when cache_mask is not set
-	 * (writeback_cache disabled) AND the relevant attributes (SIZE/MTIME)
-	 * were actually returned by the server.
+	 * Only do page cache invalidation when the size was not served from
+	 * the cache AND the relevant attributes (SIZE/MTIME) were actually
+	 * returned by the server.  Keyed off STATX_SIZE alone: i_size_write()
+	 * above took the server's size for any mask without it.  The mtime
+	 * branch neutralises itself when STATX_MTIME is set.
 	 */
-	if (!cache_mask && S_ISREG(inode->i_mode)) {
+	if (!(cache_mask & STATX_SIZE) && S_ISREG(inode->i_mode)) {
 		bool inval = false;
 
 		if (have_size && oldsize != attr->size) {
