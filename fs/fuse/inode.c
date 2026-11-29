@@ -117,6 +117,8 @@ MODULE_PARM_DESC(max_user_congthresh,
  "Global limit for the maximum congestion threshold an "
  "unprivileged user can set");
 
+#define REDFS_SUPER_MAGIC 0x46444552
+
 #define FUSE_DEFAULT_BLKSIZE 512
 
 /** Maximum number of outstanding background requests */
@@ -1409,7 +1411,7 @@ static void fuse_send_destroy(struct fuse_mount *fm)
 
 static void convert_fuse_statfs(struct kstatfs *stbuf, struct fuse_kstatfs *attr)
 {
-	stbuf->f_type    = FUSE_SUPER_MAGIC;
+	stbuf->f_type    = REDFS_SUPER_MAGIC;
 	stbuf->f_bsize   = attr->bsize;
 	stbuf->f_frsize  = attr->frsize;
 	stbuf->f_blocks  = attr->blocks;
@@ -1430,7 +1432,7 @@ static int fuse_statfs(struct dentry *dentry, struct kstatfs *buf)
 	int err;
 
 	if (!fuse_allow_current_process(fm->fc)) {
-		buf->f_type = FUSE_SUPER_MAGIC;
+		buf->f_type = REDFS_SUPER_MAGIC;
 		return 0;
 	}
 
@@ -2263,6 +2265,8 @@ static void process_init_reply(struct fuse_mount *fm, struct fuse_args *args,
 				/* FUSE_QUOTA_ENABLED counts only with it */
 				fuse_qlease_conn_start(fc, flags & FUSE_QUOTA_ENABLED);
 			}
+			if (flags & FUSE_GDS_SUPPORT)
+				fc->gds_support = 1;
 		} else {
 			ra_pages = fc->max_read / PAGE_SIZE;
 			fc->no_lock = 1;
@@ -2318,7 +2322,7 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
 		FUSE_EXPIRE_INODE_ENTRY | FUSE_DATASET_DEV | FUSE_URING_REDUCED_Q |
 		FUSE_EXPIRE_INODE_ENTRY |
 		FUSE_REQUEST_TIMEOUT | FUSE_SETATTR_WRITEBACK | FUSE_QUOTA_LEASE |
-		FUSE_QUOTA_ENABLED;
+		FUSE_QUOTA_ENABLED | FUSE_GDS_SUPPORT;
 #ifdef CONFIG_FUSE_DAX
 	if (fm->fc->dax)
 		flags |= FUSE_MAP_ALIGNMENT;
@@ -2513,7 +2517,7 @@ static void fuse_fill_attr_from_inode(struct fuse_attr *attr,
 
 static void fuse_sb_defaults(struct super_block *sb)
 {
-	sb->s_magic = FUSE_SUPER_MAGIC;
+	sb->s_magic = REDFS_SUPER_MAGIC;
 	sb->s_op = &fuse_super_operations;
 	sb->s_xattr = fuse_xattr_handlers;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
