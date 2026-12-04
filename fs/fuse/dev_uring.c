@@ -120,6 +120,8 @@ static bool fuse_uring_bg_budget(struct fuse_conn *fc)
 static void fuse_uring_flush_queue_bg_crit(struct fuse_ring_queue *queue)
 {
 	struct fuse_conn *fc = queue->ring->fc;
+	/* promoted requests go to the head, in the order they are admitted */
+	struct list_head *pos = &queue->fuse_req_queue;
 
 	lockdep_assert_held(&queue->lock);
 	lockdep_assert_held(&fc->bg_lock);
@@ -136,7 +138,12 @@ static void fuse_uring_flush_queue_bg_crit(struct fuse_ring_queue *queue)
 		set_bit(FR_URING_CRITICAL, &req->flags);
 		queue->active_bg_critical++;
 
-		list_move_tail(&req->list, &queue->fuse_req_queue);
+		if (test_and_clear_bit(FR_URING_PROMOTED, &req->flags)) {
+			list_move(&req->list, pos);
+			pos = &req->list;
+		} else {
+			list_move_tail(&req->list, &queue->fuse_req_queue);
+		}
 	}
 }
 
@@ -2032,6 +2039,53 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 	fuse_uring_dispatch_pending(queue);
 
 	return true;
+}
+
+/*
+ * Move a critical background request that has not reached an entry yet to the
+ * head of the list it waits on, so it is admitted or dispatched next. A DLM
+ * revoke uses this for the WRITEs it waits for (fuse_writeback_promote()).
+ * The caller keeps the request alive (fi->lock, see struct fuse_args).
+ *
+ * Under the queue lock such a request is on fuse_req_bg_crit_queue until
+ * fuse_uring_flush_queue_bg_crit() sets FR_URING_CRITICAL and moves it to
+ * fuse_req_queue, where it stays until fuse_uring_add_to_pq() gives it an
+ * entry. Anywhere else it has a ring_entry or an empty list, or the queue is
+ * stopped and abort may have spliced fuse_req_queue to a private list.
+ *
+ * A request moved on fuse_req_bg_crit_queue is marked FR_URING_PROMOTED, so
+ * that fuse_uring_flush_queue_bg_crit() admits it at the head of
+ * fuse_req_queue, not behind the admitted backlog. Admission clears the mark.
+ * A marked request that ends without admission (abort, stopped queue) is
+ * freed with the mark, which nothing else reads.
+ */
+int fuse_uring_promote_req(struct fuse_req *req)
+{
+	/* stable under the caller's fi->lock, see fuse_writeback_promote() */
+	struct fuse_ring_queue *queue = READ_ONCE(req->ring_queue);
+	int ret = FUSE_URING_PROMOTE_BUSY;
+
+	if (!queue || !test_bit(FR_URING, &req->flags))
+		return FUSE_URING_PROMOTE_NONE;
+	if (!test_bit(FR_BACKGROUND, &req->flags) ||
+	    !fuse_uring_req_critical(req))
+		return FUSE_URING_PROMOTE_NONE;
+
+	spin_lock(&queue->lock);
+	if (req->ring_entry || list_empty(&req->list) || queue->stopped)
+		goto out;
+
+	if (test_bit(FR_URING_CRITICAL, &req->flags)) {
+		list_move(&req->list, &queue->fuse_req_queue);
+		ret = FUSE_URING_PROMOTED_READY;
+	} else {
+		set_bit(FR_URING_PROMOTED, &req->flags);
+		list_move(&req->list, &queue->fuse_req_bg_crit_queue);
+		ret = FUSE_URING_PROMOTED_CRIT;
+	}
+out:
+	spin_unlock(&queue->lock);
+	return ret;
 }
 
 bool fuse_uring_remove_pending_req(struct fuse_req *req)
