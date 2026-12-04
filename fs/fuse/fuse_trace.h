@@ -152,6 +152,51 @@ TRACE_EVENT(fuse_request_end,
 		  __entry->unique, __entry->len, __entry->error)
 );
 
+TRACE_EVENT(fuse_inval_promote,
+	TP_PROTO(struct inode *inode, unsigned int reason, pgoff_t idx_from,
+		 pgoff_t idx_to, unsigned int found, unsigned int moved_ready,
+		 unsigned int moved_crit, unsigned int busy, unsigned int none,
+		 unsigned int unsent),
+	TP_ARGS(inode, reason, idx_from, idx_to, found, moved_ready, moved_crit,
+		busy, none, unsent),
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(unsigned int,	reason)
+		__field(pgoff_t,	idx_from)
+		__field(pgoff_t,	idx_to)
+		__field(unsigned int,	found)
+		__field(unsigned int,	moved_ready)
+		__field(unsigned int,	moved_crit)
+		__field(unsigned int,	busy)
+		__field(unsigned int,	none)
+		__field(unsigned int,	unsent)
+	),
+	TP_fast_assign(
+		__entry->connection	= get_fuse_conn(inode)->dev;
+		__entry->nodeid		= get_node_id(inode);
+		__entry->reason		= reason;
+		__entry->idx_from	= idx_from;
+		__entry->idx_to		= idx_to;
+		__entry->found		= found;
+		__entry->moved_ready	= moved_ready;
+		__entry->moved_crit	= moved_crit;
+		__entry->busy		= busy;
+		__entry->none		= none;
+		__entry->unsent		= unsent;
+	),
+	TP_printk("connection %u nodeid %llu %s pages %lu-%lu found %u "
+		  "moved %u+%u busy %u none %u unsent %u",
+		  __entry->connection, __entry->nodeid,
+		  __print_symbolic(__entry->reason,
+				   { FUSE_PROMOTE_REVOKE, "revoke" },
+				   { FUSE_PROMOTE_PAGE_WAIT, "page_wait" }),
+		  __entry->idx_from,
+		  __entry->idx_to, __entry->found, __entry->moved_ready,
+		  __entry->moved_crit, __entry->busy, __entry->none,
+		  __entry->unsent)
+);
+
 TRACE_EVENT(fuse_qlease_reply,
 	TP_PROTO(struct inode *inode, const struct fuse_quota_lease *ql,
 		 bool wanted),
