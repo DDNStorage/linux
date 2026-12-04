@@ -839,7 +839,7 @@ static void fuse_writepages_insert(struct fuse_inode *fi,
  * writeback backlog of the connection (RED-57013). Promoted WRITEs keep their
  * relative order: they are moved from the lowest index up. A long range is
  * walked in batches, dropping fi->lock in between, so the caller must be able
- * to sleep. @reason only tells the fuse_inval_promote tracepoint which caller
+ * to sleep. @reason only tells the fuse_writeback_promote tracepoint which caller
  * it was.
  */
 void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
@@ -905,7 +905,7 @@ next:
 				   writepages_entry) : NULL;
 	}
 	spin_unlock(&fi->lock);
-	trace_fuse_inval_promote(inode, reason, idx_from, idx_to, found,
+	trace_fuse_writeback_promote(inode, reason, idx_from, idx_to, found,
 				 moved_ready, moved_crit, queued, busy, none,
 				 unsent);
 }

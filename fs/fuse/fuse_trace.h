@@ -152,7 +152,7 @@ TRACE_EVENT(fuse_request_end,
 		  __entry->unique, __entry->len, __entry->error)
 );
 
-TRACE_EVENT(fuse_inval_promote,
+TRACE_EVENT(fuse_writeback_promote,
 	TP_PROTO(struct inode *inode, unsigned int reason, pgoff_t idx_from,
 		 pgoff_t idx_to, unsigned int found, unsigned int moved_ready,
 		 unsigned int moved_crit, unsigned int queued, unsigned int busy,
