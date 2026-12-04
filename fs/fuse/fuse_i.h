@@ -214,6 +214,9 @@ struct fuse_inode {
 			/* Writepages pending on truncate or fsync */
 			struct list_head queued_writes;
 
+			/* Writepages queued or in flight, by first page index; under fi->lock */
+			struct rb_root writepages;
+
 			/* Number of sent writes, a negative bias
 			 * (FUSE_NOWRITE) means more writes are blocked */
 			int writectr;
@@ -525,6 +528,15 @@ struct fuse_args {
 	 * DLM revoke that waits on page invalidation on this node.
 	 */
 	bool uring_critical:1;
+	/*
+	 * The request carrying these args, set by fuse_args_to_req() and not
+	 * cleared after the request ends. Meaningful only for writeback args,
+	 * and followed only under fi->lock while the wpa is in fi->writepages:
+	 * fuse_writepage_end() takes fi->lock to remove the wpa before the
+	 * request is freed. A walker takes the request's queue lock before
+	 * reading the request's state.
+	 */
+	struct fuse_req *req;
 	struct fuse_in_arg in_args[4];
 	struct fuse_arg out_args[2];
 	void (*end)(struct fuse_mount *fm, struct fuse_args *args, int error);
@@ -626,6 +638,8 @@ struct fuse_io_priv {
  *			queue active critical background requests
  * FR_URING_BG_RETURNED: fuse-io-uring gave back the request's share of
  *			fc->active_background before fuse_request_end()
+ * FR_URING_PROMOTED:	promoted on fuse_req_bg_crit_queue, to be admitted at
+ *			the head of fuse_req_queue, see fuse_uring_promote_req()
  */
 enum fuse_req_flag {
 	FR_ISREPLY,
@@ -645,6 +659,7 @@ enum fuse_req_flag {
 	FR_URING_NONCRIT,
 	FR_URING_CRITICAL,
 	FR_URING_BG_RETURNED,
+	FR_URING_PROMOTED,
 };
 
 /**
@@ -1745,6 +1760,11 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 				u32 mask);
 
 void fuse_flush_writepages(struct inode *inode);
+/* fuse_writeback_promote() reasons, printed by the fuse_inval_promote event */
+#define FUSE_PROMOTE_REVOKE	0
+#define FUSE_PROMOTE_PAGE_WAIT	1
+void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
+			    unsigned int reason);
 
 void fuse_set_nowrite(struct inode *inode);
 void fuse_release_nowrite(struct inode *inode);

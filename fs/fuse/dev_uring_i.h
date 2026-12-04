@@ -9,6 +9,12 @@
 
 #include "fuse_i.h"
 
+/* fuse_uring_promote_req() results */
+#define FUSE_URING_PROMOTE_NONE		(-1)	/* not on an io-uring queue */
+#define FUSE_URING_PROMOTE_BUSY		0	/* in an entry, in userspace or ending */
+#define FUSE_URING_PROMOTED_READY	1	/* moved on fuse_req_queue */
+#define FUSE_URING_PROMOTED_CRIT	2	/* moved on fuse_req_bg_crit_queue */
+
 #ifdef CONFIG_FUSE_IO_URING
 
 #define FUSE_URING_TEARDOWN_TIMEOUT (5 * HZ)
@@ -200,6 +206,7 @@ int fuse_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags);
 void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req);
 bool fuse_uring_queue_bq_req(struct fuse_req *req);
 bool fuse_uring_remove_pending_req(struct fuse_req *req);
+int fuse_uring_promote_req(struct fuse_req *req);
 bool fuse_uring_request_expired(struct fuse_conn *fc);
 
 static inline void fuse_uring_abort(struct fuse_conn *fc)
@@ -254,6 +261,11 @@ static inline bool fuse_uring_ready(struct fuse_conn *fc)
 static inline bool fuse_uring_remove_pending_req(struct fuse_req *req)
 {
 	return false;
+}
+
+static inline int fuse_uring_promote_req(struct fuse_req *req)
+{
+	return FUSE_URING_PROMOTE_NONE;
 }
 
 static inline bool fuse_uring_request_expired(struct fuse_conn *fc)

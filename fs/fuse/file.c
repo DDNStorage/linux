@@ -10,6 +10,7 @@
 #include "fuse_dlm_cache.h"
 #include "fuse_qlease.h"
 #include "fuse_trace.h"
+#include "dev_uring_i.h"
 
 #include <linux/pagemap.h>
 #include <linux/slab.h>
@@ -619,9 +620,172 @@ u64 fuse_lock_owner_id(struct fuse_conn *fc, fl_owner_t id)
 struct fuse_writepage_args {
 	struct fuse_io_args ia;
 	struct list_head queue_entry;
+	struct rb_node writepages_entry;
 	struct inode *inode;
 	struct fuse_sync_bucket *bucket;
 };
+
+static pgoff_t fuse_wpa_index(struct fuse_writepage_args *wpa)
+{
+	return wpa->ia.write.in.offset >> PAGE_SHIFT;
+}
+
+/* Pages the WRITE covers, from its byte range: a folio may be large */
+static pgoff_t fuse_wpa_pages(struct fuse_writepage_args *wpa)
+{
+	struct fuse_args_pages *ap = &wpa->ia.ap;
+	unsigned int last = ap->num_folios - 1;
+	loff_t end = folio_pos(ap->folios[last]) + ap->descs[last].offset +
+		     ap->descs[last].length;
+
+	return ((end - 1) >> PAGE_SHIFT) - fuse_wpa_index(wpa) + 1;
+}
+
+/*
+ * A queued or in-flight writepage overlapping [idx_from, idx_to], the one with
+ * the lowest index, or NULL. Writepages never overlap each other: a folio stays
+ * under writeback until its WRITE is answered. Called with fi->lock held.
+ */
+static struct fuse_writepage_args *fuse_find_writeback(struct fuse_inode *fi,
+						       pgoff_t idx_from,
+						       pgoff_t idx_to)
+{
+	struct rb_node *n = fi->writepages.rb_node;
+	struct fuse_writepage_args *found = NULL;
+
+	while (n) {
+		struct fuse_writepage_args *wpa;
+		pgoff_t curr;
+
+		wpa = rb_entry(n, struct fuse_writepage_args, writepages_entry);
+		curr = fuse_wpa_index(wpa);
+		if (idx_from >= curr + fuse_wpa_pages(wpa)) {
+			n = n->rb_right;
+		} else if (idx_to < curr) {
+			n = n->rb_left;
+		} else {
+			found = wpa;
+			n = n->rb_left;
+		}
+	}
+
+	return found;
+}
+
+/* Called with fi->lock held, before the wpa is queued for sending */
+static void fuse_writepages_insert(struct fuse_inode *fi,
+				   struct fuse_writepage_args *wpa)
+{
+	struct rb_node **p = &fi->writepages.rb_node, *parent = NULL;
+	pgoff_t idx = fuse_wpa_index(wpa);
+	pgoff_t idx_end = idx + fuse_wpa_pages(wpa) - 1;
+
+	while (*p) {
+		struct fuse_writepage_args *curr;
+		pgoff_t curr_idx;
+
+		parent = *p;
+		curr = rb_entry(parent, struct fuse_writepage_args, writepages_entry);
+		curr_idx = fuse_wpa_index(curr);
+		/* Writepages never overlap, see fuse_find_writeback() */
+		WARN_ON_ONCE(idx <= curr_idx + fuse_wpa_pages(curr) - 1 &&
+			     curr_idx <= idx_end);
+		if (idx < curr_idx)
+			p = &parent->rb_left;
+		else
+			p = &parent->rb_right;
+	}
+	rb_link_node(&wpa->writepages_entry, parent, p);
+	rb_insert_color(&wpa->writepages_entry, &fi->writepages);
+}
+
+/*
+ * Someone is about to wait for the writeback of [start, end]: a DLM revoke
+ * between filemap_fdatawrite_range() and filemap_fdatawait_range*() over its
+ * range (FUSE_PROMOTE_REVOKE), or a task in fuse_wait_on_folio_writeback() for
+ * one folio, which may hold the IO range lock a revoke needs
+ * (FUSE_PROMOTE_PAGE_WAIT). Move the queued WRITEs of that range to the head
+ * of their io-uring queue, so the waiter waits for them and not for the whole
+ * writeback backlog of the connection (RED-57013). Promoted WRITEs keep their
+ * relative order: they are moved from the highest index down. @reason only
+ * tells the fuse_inval_promote tracepoint which caller it was.
+ */
+void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
+			    unsigned int reason)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	pgoff_t idx_from = start >> PAGE_SHIFT;
+	pgoff_t idx_to = end >> PAGE_SHIFT;
+	unsigned int found = 0, moved_ready = 0, moved_crit = 0;
+	unsigned int busy = 0, none = 0, unsent = 0;
+	struct fuse_writepage_args *wpa, *first;
+	struct rb_node *n;
+
+	spin_lock(&fi->lock);
+	first = fuse_find_writeback(fi, idx_from, idx_to);
+	if (!first)
+		goto out;
+
+	/* the last overlapping wpa, then walk back to the first */
+	n = &first->writepages_entry;
+	while (rb_next(n)) {
+		wpa = rb_entry(rb_next(n), struct fuse_writepage_args,
+			       writepages_entry);
+		if (fuse_wpa_index(wpa) > idx_to)
+			break;
+		n = rb_next(n);
+	}
+	for (;;) {
+		struct fuse_req *req;
+
+		wpa = rb_entry(n, struct fuse_writepage_args, writepages_entry);
+		found++;
+		/* stable under fi->lock; READ_ONCE pairs with fuse_args_to_req() */
+		req = READ_ONCE(wpa->ia.ap.args.req);
+		if (!req) {
+			unsent++;
+			goto next;
+		}
+		switch (fuse_uring_promote_req(req)) {
+		case FUSE_URING_PROMOTED_READY:
+			moved_ready++;
+			break;
+		case FUSE_URING_PROMOTED_CRIT:
+			moved_crit++;
+			break;
+		case FUSE_URING_PROMOTE_BUSY:
+			busy++;
+			break;
+		default:
+			none++;
+			break;
+		}
+next:
+		if (wpa == first)
+			break;
+		n = rb_prev(n);
+	}
+out:
+	spin_unlock(&fi->lock);
+	trace_fuse_inval_promote(inode, reason, idx_from, idx_to, found,
+				 moved_ready, moved_crit, busy, none, unsent);
+}
+
+static void fuse_wait_on_folio_writeback(struct inode *inode,
+					 struct folio *folio)
+{
+	struct fuse_conn *fc = get_fuse_conn(inode);
+
+	/*
+	 * Whoever waits here may hold the IO range lock a DLM revoke needs,
+	 * so the WRITE of this folio jumps the writeback backlog (RED-57013).
+	 */
+	if (folio_test_writeback(folio) && fc->writeback_cache && fc->dlm)
+		fuse_writeback_promote(inode, folio_pos(folio),
+				       folio_pos(folio) + folio_size(folio) - 1,
+				       FUSE_PROMOTE_PAGE_WAIT);
+	folio_wait_writeback(folio);
+}
 
 /*
  * Wait for all pending writepages on the inode to finish.
@@ -1864,7 +2028,7 @@ static void fuse_send_write_pages(struct fuse_write_pages_req *wr,
 	int err;
 
 	for (i = 0; i < ap->num_folios; i++)
-		folio_wait_writeback(ap->folios[i]);
+		fuse_wait_on_folio_writeback(file_inode(file), ap->folios[i]);
 
 	fuse_write_args_fill(ia, ff, pos, wr->count);
 	ia->write.in.flags = fuse_write_flags(iocb);
@@ -3766,6 +3930,14 @@ __acquires(fi->lock)
 
 	err = fuse_simple_background(fm, args, GFP_ATOMIC);
 	if (err == -ENOMEM) {
+		/*
+		 * The request is queued, or freed if queueing fails, with
+		 * fi->lock dropped, so it must not be reachable from
+		 * fi->writepages: take the wpa out first. Such a WRITE is not
+		 * promotable.
+		 */
+		rb_erase(&wpa->writepages_entry, &fi->writepages);
+		RB_CLEAR_NODE(&wpa->writepages_entry);
 		spin_unlock(&fi->lock);
 		err = fuse_simple_background(fm, args, GFP_NOFS | __GFP_NOFAIL);
 		spin_lock(&fi->lock);
@@ -3778,6 +3950,8 @@ __acquires(fi->lock)
 	return;
 
  out_free:
+	if (!RB_EMPTY_NODE(&wpa->writepages_entry))
+		rb_erase(&wpa->writepages_entry, &fi->writepages);
 	fi->writectr--;
 	fuse_writepage_finish(wpa);
 	spin_unlock(&fi->lock);
@@ -3827,6 +4001,8 @@ static void fuse_writepage_end(struct fuse_mount *fm, struct fuse_args *args,
 	if (!fc->writeback_cache)
 		fuse_invalidate_attr_mask(inode, FUSE_STATX_MODIFY);
 	spin_lock(&fi->lock);
+	if (!RB_EMPTY_NODE(&wpa->writepages_entry))
+		rb_erase(&wpa->writepages_entry, &fi->writepages);
 	fi->writectr--;
 	fuse_writepage_finish(wpa);
 	spin_unlock(&fi->lock);
@@ -3992,6 +4168,7 @@ static void fuse_writepages_send(struct inode *inode,
 	struct fuse_inode *fi = get_fuse_inode(inode);
 
 	spin_lock(&fi->lock);
+	fuse_writepages_insert(fi, wpa);
 	list_add_tail(&wpa->queue_entry, &fi->queued_writes);
 	fuse_flush_writepages(inode);
 	spin_unlock(&fi->lock);
@@ -4172,7 +4349,7 @@ static int fuse_launder_folio(struct folio *folio)
 		err = iomap_writeback_folio(&wpc, folio);
 		err = fuse_iomap_writeback_submit(&wpc, err);
 		if (!err)
-			folio_wait_writeback(folio);
+			fuse_wait_on_folio_writeback(wpc.inode, folio);
 		else
 			pr_warn_ratelimited("fuse: launder write failed, nodeid %llu pos %lld: %d\n",
 					    get_node_id(wpc.inode),
@@ -4382,7 +4559,7 @@ static vm_fault_t fuse_page_mkwrite(struct vm_fault *vmf)
 		return VM_FAULT_NOPAGE;
 	}
 
-	folio_wait_writeback(folio);
+	fuse_wait_on_folio_writeback(inode, folio);
 	return VM_FAULT_LOCKED;
 }
 
@@ -5886,6 +6063,7 @@ void fuse_init_file_inode(struct inode *inode, unsigned int flags)
 
 	INIT_LIST_HEAD(&fi->write_files);
 	INIT_LIST_HEAD(&fi->queued_writes);
+	fi->writepages = RB_ROOT;
 	fuse_dlm_cache_init(fi);
 	fuse_range_lock_tree_init(fi);
 	fuse_qlease_inode_init(fi);
