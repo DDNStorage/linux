@@ -240,6 +240,7 @@ static void fuse_evict_inode(struct inode *inode)
 		WARN_ON(fi->iocachectr != 0);
 		WARN_ON(!list_empty(&fi->write_files));
 		WARN_ON(!list_empty(&fi->queued_writes));
+		WARN_ON(!RB_EMPTY_ROOT(&fi->writepages));
 		fuse_dlm_cache_release_locks(fi);
 	}
 	/*
@@ -1208,6 +1209,9 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 			}
 			werr = filemap_fdatawrite_range(inode->i_mapping,
 							wb_start, wb_end);
+			if (range_locked)
+				fuse_writeback_promote(inode, wb_start, wb_end,
+						       FUSE_PROMOTE_REVOKE);
 			err = filemap_fdatawait_range_keep_errors(inode->i_mapping,
 								  wb_start, wb_end);
 			if (werr)
