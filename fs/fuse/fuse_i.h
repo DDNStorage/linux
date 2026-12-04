@@ -1710,7 +1710,7 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 				u32 mask);
 
 void fuse_flush_writepages(struct inode *inode);
-/* fuse_writeback_promote() reasons, printed by the fuse_inval_promote event */
+/* fuse_writeback_promote() reasons, printed by the trace event of that name */
 #define FUSE_PROMOTE_REVOKE	0
 #define FUSE_PROMOTE_PAGE_WAIT	1
 void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
