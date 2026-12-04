@@ -135,31 +135,45 @@ static bool fuse_uring_bg_budget(struct fuse_conn *fc)
 static void fuse_uring_flush_queue_bg_crit(struct fuse_ring_queue *queue)
 {
 	struct fuse_conn *fc = queue->ring->fc;
-	/* promoted requests go to the head, in the order they are admitted */
-	struct list_head *pos = &queue->fuse_req_queue;
 
 	lockdep_assert_held(&queue->lock);
 	lockdep_assert_held(&fc->bg_lock);
 
-	while ((fuse_uring_bg_budget(fc) ||
-		!queue->active_bg_critical) &&
-	       !list_empty(&queue->fuse_req_bg_crit_queue)) {
+	while (fuse_uring_bg_budget(fc) || !queue->active_bg_critical) {
+		struct list_head *to = &queue->fuse_req_prio_queue;
 		struct fuse_req *req;
 
-		req = list_first_entry(&queue->fuse_req_bg_crit_queue,
-				       struct fuse_req, list);
+		/* promoted requests first, each list in order */
+		req = list_first_entry_or_null(&queue->fuse_req_bg_crit_prio_queue,
+					       struct fuse_req, list);
+		if (!req) {
+			req = list_first_entry_or_null(&queue->fuse_req_bg_crit_queue,
+						       struct fuse_req, list);
+			to = &queue->fuse_req_queue;
+		}
+		if (!req)
+			break;
+
 		fc->active_background++;
 		queue->active_background++;
 		set_bit(FR_URING_CRITICAL, &req->flags);
 		queue->active_bg_critical++;
-
-		if (test_and_clear_bit(FR_URING_PROMOTED, &req->flags)) {
-			list_move(&req->list, pos);
-			pos = &req->list;
-		} else {
-			list_move_tail(&req->list, &queue->fuse_req_queue);
-		}
+		list_move_tail(&req->list, to);
 	}
+}
+
+/*
+ * The next request for an entry: requests a task is blocked on first, then
+ * the rest, each in the order queued.
+ */
+static struct fuse_req *fuse_uring_next_queued(struct fuse_ring_queue *queue)
+{
+	lockdep_assert_held(&queue->lock);
+
+	return list_first_entry_or_null(&queue->fuse_req_prio_queue,
+					struct fuse_req, list) ?:
+	       list_first_entry_or_null(&queue->fuse_req_queue,
+					struct fuse_req, list);
 }
 
 /*
@@ -303,7 +317,8 @@ static void fuse_uring_end_active(struct fuse_ring_queue *queue,
 
 	/* Without waiting bg requests there is no contention, and no bg_lock. */
 	if (list_empty(&queue->fuse_req_bg_queue) &&
-	    list_empty(&queue->fuse_req_bg_crit_queue)) {
+	    list_empty(&queue->fuse_req_bg_crit_queue) &&
+	    list_empty(&queue->fuse_req_bg_crit_prio_queue)) {
 		fuse_uring_flush_queue_fg(queue);
 		return;
 	}
@@ -381,6 +396,7 @@ static void fuse_uring_abort_end_queue_requests(struct fuse_ring_queue *queue)
 	LIST_HEAD(req_list);
 
 	spin_lock(&queue->lock);
+	list_splice_init(&queue->fuse_req_prio_queue, &queue->fuse_req_queue);
 	list_for_each_entry(req, &queue->fuse_req_queue, list) {
 		clear_bit(FR_PENDING, &req->flags);
 		if (test_and_clear_bit(FR_URING_NONCRIT, &req->flags))
@@ -452,8 +468,10 @@ bool fuse_uring_request_expired(struct fuse_conn *fc)
 
 		spin_lock(&queue->lock);
 		if (fuse_request_expired(fc, &queue->fuse_req_queue) ||
+		    fuse_request_expired(fc, &queue->fuse_req_prio_queue) ||
 		    fuse_request_expired(fc, &queue->fuse_req_bg_queue) ||
 		    fuse_request_expired(fc, &queue->fuse_req_bg_crit_queue) ||
+		    fuse_request_expired(fc, &queue->fuse_req_bg_crit_prio_queue) ||
 		    fuse_request_expired(fc, &queue->fuse_req_fg_queue) ||
 		    ent_list_request_expired(fc, &queue->ent_w_req_queue) ||
 		    ent_list_request_expired(fc, &queue->ent_in_userspace)) {
@@ -678,8 +696,10 @@ static struct fuse_ring_queue *fuse_uring_create_queue(struct fuse_ring *ring,
 	INIT_LIST_HEAD(&queue->ent_w_req_queue);
 	INIT_LIST_HEAD(&queue->ent_in_userspace);
 	INIT_LIST_HEAD(&queue->fuse_req_queue);
+	INIT_LIST_HEAD(&queue->fuse_req_prio_queue);
 	INIT_LIST_HEAD(&queue->fuse_req_bg_queue);
 	INIT_LIST_HEAD(&queue->fuse_req_bg_crit_queue);
+	INIT_LIST_HEAD(&queue->fuse_req_bg_crit_prio_queue);
 	INIT_LIST_HEAD(&queue->fuse_req_fg_queue);
 	INIT_LIST_HEAD(&queue->ent_released);
 
@@ -1281,12 +1301,11 @@ static struct fuse_req *fuse_uring_ent_assign_req(struct fuse_ring_ent *ent)
 {
 	struct fuse_req *req;
 	struct fuse_ring_queue *queue = ent->queue;
-	struct list_head *req_queue = &queue->fuse_req_queue;
 
 	lockdep_assert_held(&queue->lock);
 
 	/* get and assign the next entry while it is still holding the lock */
-	req = list_first_entry_or_null(req_queue, struct fuse_req, list);
+	req = fuse_uring_next_queued(queue);
 	if (req)
 		fuse_uring_add_req_to_ring_ent(ent, req);
 
@@ -1326,7 +1345,7 @@ out:
 static void fuse_uring_dispatch_ent(struct fuse_ring_ent *ent, bool bg);
 
 /*
- * Hand each request on fuse_req_queue to an available entry. Freeing a slot
+ * Hand each queued request to an available entry. Freeing a slot
  * or background budget can admit more than one request at once, and every one
  * of them needs an entry: a request left on fuse_req_queue next to an idle
  * entry waits for the next event on this queue, which never comes when the
@@ -1344,8 +1363,7 @@ static void fuse_uring_dispatch_pending(struct fuse_ring_queue *queue)
 		spin_lock(&queue->lock);
 		ent = list_first_entry_or_null(&queue->ent_avail_queue,
 					       struct fuse_ring_ent, list);
-		req = ent ? list_first_entry_or_null(&queue->fuse_req_queue,
-						     struct fuse_req, list) : NULL;
+		req = ent ? fuse_uring_next_queued(queue) : NULL;
 		if (req)
 			fuse_uring_add_req_to_ring_ent(ent, req);
 		spin_unlock(&queue->lock);
@@ -1373,7 +1391,7 @@ retry:
 	fuse_uring_ent_avail(ent, queue);
 	req = fuse_uring_ent_assign_req(ent);
 	/* the request that ended might have admitted more than this one */
-	more = !list_empty(&queue->fuse_req_queue) &&
+	more = fuse_uring_next_queued(queue) &&
 	       !list_empty(&queue->ent_avail_queue);
 	spin_unlock(&queue->lock);
 
@@ -1987,17 +2005,18 @@ void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 		 * A foreground critical request has a task blocked on it,
 		 * often one that holds an IO range lock a DLM revoke needs
 		 * (a read-modify-write READ in fuse_write_begin()). It goes
-		 * ahead of the writeback backlog (RED-57013).
+		 * ahead of the writeback backlog (RED-57013), in order with
+		 * the other requests a task is blocked on.
 		 */
-		list_add(&req->list, &queue->fuse_req_queue);
+		set_bit(FR_URING_PRIO, &req->flags);
+		list_add_tail(&req->list, &queue->fuse_req_prio_queue);
 	} else {
 		list_add_tail(&req->list, &queue->fuse_req_queue);
 	}
 
 	ent = list_first_entry_or_null(&queue->ent_avail_queue,
 				       struct fuse_ring_ent, list);
-	next = ent ? list_first_entry_or_null(&queue->fuse_req_queue,
-					      struct fuse_req, list) : NULL;
+	next = ent ? fuse_uring_next_queued(queue) : NULL;
 	if (next)
 		fuse_uring_add_req_to_ring_ent(ent, next);
 
@@ -2061,21 +2080,21 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 
 /*
  * Move a critical background request that has not reached an entry yet to the
- * head of the list it waits on, so it is admitted or dispatched next. A DLM
- * revoke uses this for the WRITEs it waits for (fuse_writeback_promote()).
- * The caller keeps the request alive (fi->lock, see struct fuse_args).
+ * tail of a priority list, so it is admitted or dispatched before the backlog,
+ * in the order promoted. A DLM revoke uses this for the WRITEs it waits for,
+ * and a writer for the page it waits for (fuse_writeback_promote()). The
+ * caller keeps the request alive (fi->lock, see struct fuse_args).
  *
  * Under the queue lock such a request is on fuse_req_bg_crit_queue until
  * fuse_uring_flush_queue_bg_crit() sets FR_URING_CRITICAL and moves it to
  * fuse_req_queue, where it stays until fuse_uring_add_to_pq() gives it an
- * entry. Anywhere else it has a ring_entry or an empty list, or the queue is
- * stopped and abort may have spliced fuse_req_queue to a private list.
+ * entry. A promoted one goes from fuse_req_bg_crit_prio_queue to
+ * fuse_req_prio_queue instead. Anywhere else it has a ring_entry or an empty
+ * list, or the queue is stopped and abort may have spliced the lists to a
+ * private list.
  *
- * A request moved on fuse_req_bg_crit_queue is marked FR_URING_PROMOTED, so
- * that fuse_uring_flush_queue_bg_crit() admits it at the head of
- * fuse_req_queue, not behind the admitted backlog. Admission clears the mark.
- * A marked request that ends without admission (abort, stopped queue) is
- * freed with the mark, which nothing else reads.
+ * FR_URING_PRIO marks a request already on a priority list, so that promoting
+ * it again does not move it behind requests promoted after it.
  */
 int fuse_uring_promote_req(struct fuse_req *req)
 {
@@ -2099,12 +2118,15 @@ int fuse_uring_promote_req(struct fuse_req *req)
 	if (req->ring_entry || list_empty(&req->list) || queue->stopped)
 		goto out;
 
-	if (test_bit(FR_URING_CRITICAL, &req->flags)) {
-		list_move(&req->list, &queue->fuse_req_queue);
+	if (test_bit(FR_URING_PRIO, &req->flags)) {
+		ret = FUSE_URING_PROMOTE_QUEUED;
+	} else if (test_bit(FR_URING_CRITICAL, &req->flags)) {
+		set_bit(FR_URING_PRIO, &req->flags);
+		list_move_tail(&req->list, &queue->fuse_req_prio_queue);
 		ret = FUSE_URING_PROMOTED_READY;
 	} else {
-		set_bit(FR_URING_PROMOTED, &req->flags);
-		list_move(&req->list, &queue->fuse_req_bg_crit_queue);
+		set_bit(FR_URING_PRIO, &req->flags);
+		list_move_tail(&req->list, &queue->fuse_req_bg_crit_prio_queue);
 		ret = FUSE_URING_PROMOTED_CRIT;
 	}
 out:

@@ -638,8 +638,9 @@ struct fuse_io_priv {
  *			queue active critical background requests
  * FR_URING_BG_RETURNED: fuse-io-uring gave back the request's share of
  *			fc->active_background before fuse_request_end()
- * FR_URING_PROMOTED:	promoted on fuse_req_bg_crit_queue, to be admitted at
- *			the head of fuse_req_queue, see fuse_uring_promote_req()
+ * FR_URING_PRIO:	on a priority list of its io-uring queue, or was there
+ *			before it got an entry: a promoted WRITE or a synchronous
+ *			critical request, see fuse_uring_promote_req()
  * FR_URING_BQ:		background request queued by fuse_uring_queue_bq_req(),
  *			not flushed from fc->bg_queue before the ring was ready
  */
@@ -661,7 +662,7 @@ enum fuse_req_flag {
 	FR_URING_NONCRIT,
 	FR_URING_CRITICAL,
 	FR_URING_BG_RETURNED,
-	FR_URING_PROMOTED,
+	FR_URING_PRIO,
 	FR_URING_BQ,
 };
 
