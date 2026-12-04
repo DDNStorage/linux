@@ -690,7 +690,7 @@ static void fuse_writepages_insert(struct fuse_inode *fi,
  * (FUSE_PROMOTE_PAGE_WAIT). Move the queued WRITEs of that range to the head
  * of their io-uring queue, so the waiter waits for them and not for the whole
  * writeback backlog of the connection (RED-57013). Promoted WRITEs keep their
- * relative order: they are moved from the highest index down. @reason only
+ * relative order: they are moved from the lowest index up. @reason only
  * tells the fuse_inval_promote tracepoint which caller it was.
  */
 void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
@@ -699,29 +699,17 @@ void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 	struct fuse_inode *fi = get_fuse_inode(inode);
 	pgoff_t idx_from = start >> PAGE_SHIFT;
 	pgoff_t idx_to = end >> PAGE_SHIFT;
-	unsigned int found = 0, moved_ready = 0, moved_crit = 0;
+	unsigned int found = 0, moved_ready = 0, moved_crit = 0, queued = 0;
 	unsigned int busy = 0, none = 0, unsent = 0;
-	struct fuse_writepage_args *wpa, *first;
+	struct fuse_writepage_args *wpa;
 	struct rb_node *n;
 
 	spin_lock(&fi->lock);
-	first = fuse_find_writeback(fi, idx_from, idx_to);
-	if (!first)
-		goto out;
-
-	/* the last overlapping wpa, then walk back to the first */
-	n = &first->writepages_entry;
-	while (rb_next(n)) {
-		wpa = rb_entry(rb_next(n), struct fuse_writepage_args,
-			       writepages_entry);
-		if (fuse_wpa_index(wpa) > idx_to)
-			break;
-		n = rb_next(n);
-	}
-	for (;;) {
+	wpa = fuse_find_writeback(fi, idx_from, idx_to);
+	/* lowest index first: promoted WRITEs are served in the order moved */
+	while (wpa && fuse_wpa_index(wpa) <= idx_to) {
 		struct fuse_req *req;
 
-		wpa = rb_entry(n, struct fuse_writepage_args, writepages_entry);
 		found++;
 		/* stable under fi->lock; READ_ONCE pairs with fuse_args_to_req() */
 		req = READ_ONCE(wpa->ia.ap.args.req);
@@ -736,6 +724,9 @@ void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 		case FUSE_URING_PROMOTED_CRIT:
 			moved_crit++;
 			break;
+		case FUSE_URING_PROMOTE_QUEUED:
+			queued++;
+			break;
 		case FUSE_URING_PROMOTE_BUSY:
 			busy++;
 			break;
@@ -744,14 +735,14 @@ void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 			break;
 		}
 next:
-		if (wpa == first)
-			break;
-		n = rb_prev(n);
+		n = rb_next(&wpa->writepages_entry);
+		wpa = n ? rb_entry(n, struct fuse_writepage_args,
+				   writepages_entry) : NULL;
 	}
-out:
 	spin_unlock(&fi->lock);
 	trace_fuse_inval_promote(inode, reason, idx_from, idx_to, found,
-				 moved_ready, moved_crit, busy, none, unsent);
+				 moved_ready, moved_crit, queued, busy, none,
+				 unsent);
 }
 
 static void fuse_wait_on_folio_writeback(struct inode *inode,
