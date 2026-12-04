@@ -3752,6 +3752,8 @@ __acquires(fi->lock)
 		 */
 		rb_erase(&wpa->writepages_entry, &fi->writepages);
 		RB_CLEAR_NODE(&wpa->writepages_entry);
+		trace_fuse_writepage_nomem(wpa->inode, fuse_wpa_index(wpa),
+					   wpa->ia.ap.num_pages);
 		spin_unlock(&fi->lock);
 		err = fuse_simple_background(fm, args, GFP_NOFS | __GFP_NOFAIL);
 		spin_lock(&fi->lock);
