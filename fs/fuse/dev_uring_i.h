@@ -12,8 +12,9 @@
 /* fuse_uring_promote_req() results */
 #define FUSE_URING_PROMOTE_NONE		(-1)	/* not on an io-uring queue */
 #define FUSE_URING_PROMOTE_BUSY		0	/* in an entry, in userspace or ending */
-#define FUSE_URING_PROMOTED_READY	1	/* moved on fuse_req_queue */
-#define FUSE_URING_PROMOTED_CRIT	2	/* moved on fuse_req_bg_crit_queue */
+#define FUSE_URING_PROMOTED_READY	1	/* moved to fuse_req_prio_queue */
+#define FUSE_URING_PROMOTED_CRIT	2	/* moved to fuse_req_bg_crit_prio_queue */
+#define FUSE_URING_PROMOTE_QUEUED	3	/* already on a priority list */
 
 #ifdef CONFIG_FUSE_IO_URING
 
@@ -101,11 +102,24 @@ struct fuse_ring_queue {
 	/* fuse requests waiting for an entry slot */
 	struct list_head fuse_req_queue;
 
+	/*
+	 * requests a task is blocked on, promoted WRITEs and synchronous
+	 * critical requests, waiting for an entry slot. Served in order,
+	 * before fuse_req_queue.
+	 */
+	struct list_head fuse_req_prio_queue;
+
 	/* non-critical background fuse requests */
 	struct list_head fuse_req_bg_queue;
 
 	/* uring_critical background fuse requests */
 	struct list_head fuse_req_bg_crit_queue;
+
+	/*
+	 * promoted uring_critical background requests, admitted in order
+	 * before fuse_req_bg_crit_queue, to fuse_req_prio_queue
+	 */
+	struct list_head fuse_req_bg_crit_prio_queue;
 
 	/* non-critical foreground fuse requests waiting for the non-critical limit */
 	struct list_head fuse_req_fg_queue;
@@ -129,8 +143,8 @@ struct fuse_ring_queue {
 	unsigned int active_background;
 
 	/*
-	 * uring_critical background requests on fuse_req_queue or in
-	 * userspace, one is always allowed regardless of the bg limits
+	 * uring_critical background requests on fuse_req_queue,
+	 * fuse_req_prio_queue or in userspace, one is always allowed regardless of the bg limits
 	 */
 	unsigned int active_bg_critical;
 
