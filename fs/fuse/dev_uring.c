@@ -1973,6 +1973,15 @@ void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 	if (fuse_uring_req_fg_noncritical(req)) {
 		list_add_tail(&req->list, &queue->fuse_req_fg_queue);
 		fuse_uring_flush_queue_fg(queue);
+	} else if (fuse_uring_req_critical(req) &&
+		   !test_bit(FR_BACKGROUND, &req->flags)) {
+		/*
+		 * A foreground critical request has a task blocked on it,
+		 * often one that holds an IO range lock a DLM revoke needs
+		 * (a read-modify-write READ in fuse_write_begin()). It goes
+		 * ahead of the writeback backlog (RED-57013).
+		 */
+		list_add(&req->list, &queue->fuse_req_queue);
 	} else {
 		list_add_tail(&req->list, &queue->fuse_req_queue);
 	}
