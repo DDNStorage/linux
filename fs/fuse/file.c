@@ -1413,6 +1413,9 @@ retry:
 		if (fuse_inode_force_dio(inode)) {
 			percpu_up_read(wb_sem);
 			res = fuse_direct_read_iter(iocb, to);
+			/* An earlier pass may have copied part already */
+			if (res > 0)
+				total += res;
 			break;
 		}
 		/*
