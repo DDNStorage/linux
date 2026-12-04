@@ -2066,6 +2066,17 @@ static int fuse_cache_wr_dlm_lock(struct file *file, loff_t pos, size_t len,
 }
 
 /*
+ * -EAGAIN from fuse_cache_wr_dlm_lock(): a revoke storm outlasted the grant
+ * retries.  Send the write direct, as the force-DIO latch does; the server
+ * takes the DLM lock for a WRITE without FUSE_WRITE_CACHE.  An IOCB_NOWAIT
+ * write keeps -EAGAIN.
+ */
+static bool fuse_cache_wr_go_direct(struct kiocb *iocb, ssize_t err)
+{
+	return err == -EAGAIN && !(iocb->ki_flags & IOCB_NOWAIT);
+}
+
+/*
  * With the writeback cache the server stamps everything it sees, so every fuse
  * inode is S_NOCMTIME.  The exception is data going into the page cache: the
  * server does not know about it until writeback, so stamp it here.  This only
@@ -2153,6 +2164,8 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 			err = fuse_cache_wr_dlm_lock(file, dlm_pos, dlm_len,
 						     &dlm_unrecorded);
+			if (fuse_cache_wr_go_direct(iocb, err))
+				return fuse_direct_write_iter(iocb, from);
 			if (err)
 				return err;
 		}
@@ -2181,6 +2194,10 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 			err = fuse_cache_wr_dlm_lock(file, dlm_pos, dlm_len,
 						     &dlm_unrecorded);
+			if (fuse_cache_wr_go_direct(iocb, err)) {
+				inode_unlock(inode);
+				return fuse_direct_write_iter(iocb, from);
+			}
 			if (err)
 				goto wb_out;
 		}
@@ -2212,6 +2229,10 @@ retry:
 				err = fuse_cache_wr_dlm_lock(file, dlm_pos,
 							     dlm_len,
 							     &dlm_unrecorded);
+				if (fuse_cache_wr_go_direct(iocb, err)) {
+					inode_unlock(inode);
+					return fuse_direct_write_iter(iocb, from);
+				}
 				if (err) {
 					/* The gate is already dropped; funnel
 					 * the failure through the one audited
