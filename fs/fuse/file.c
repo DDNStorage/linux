@@ -682,6 +682,9 @@ static void fuse_writepages_insert(struct fuse_inode *fi,
 	rb_insert_color(&wpa->writepages_entry, &fi->writepages);
 }
 
+/* writepages promoted per hold of fi->lock */
+#define FUSE_PROMOTE_BATCH	64
+
 /*
  * Someone is about to wait for the writeback of [start, end]: a DLM revoke
  * between filemap_fdatawrite_range() and filemap_fdatawait_range*() over its
@@ -690,8 +693,10 @@ static void fuse_writepages_insert(struct fuse_inode *fi,
  * (FUSE_PROMOTE_PAGE_WAIT). Move the queued WRITEs of that range to the head
  * of their io-uring queue, so the waiter waits for them and not for the whole
  * writeback backlog of the connection (RED-57013). Promoted WRITEs keep their
- * relative order: they are moved from the lowest index up. @reason only
- * tells the fuse_inval_promote tracepoint which caller it was.
+ * relative order: they are moved from the lowest index up. A long range is
+ * walked in batches, dropping fi->lock in between, so the caller must be able
+ * to sleep. @reason only tells the fuse_inval_promote tracepoint which caller
+ * it was.
  */
 void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 			    unsigned int reason)
@@ -700,7 +705,7 @@ void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 	pgoff_t idx_from = start >> PAGE_SHIFT;
 	pgoff_t idx_to = end >> PAGE_SHIFT;
 	unsigned int found = 0, moved_ready = 0, moved_crit = 0, queued = 0;
-	unsigned int busy = 0, none = 0, unsent = 0;
+	unsigned int busy = 0, none = 0, unsent = 0, batch = 0;
 	struct fuse_writepage_args *wpa;
 	struct rb_node *n;
 
@@ -735,6 +740,22 @@ void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 			break;
 		}
 next:
+		/*
+		 * A revoke of a latched inode covers the whole file. Let go of
+		 * fi->lock between batches and find the rest again by index.
+		 */
+		if (++batch == FUSE_PROMOTE_BATCH) {
+			pgoff_t next_idx = fuse_wpa_index(wpa) +
+					   wpa->ia.ap.num_pages;
+
+			batch = 0;
+			spin_unlock(&fi->lock);
+			cond_resched();
+			spin_lock(&fi->lock);
+			wpa = next_idx <= idx_to ?
+				fuse_find_writeback(fi, next_idx, idx_to) : NULL;
+			continue;
+		}
 		n = rb_next(&wpa->writepages_entry);
 		wpa = n ? rb_entry(n, struct fuse_writepage_args,
 				   writepages_entry) : NULL;
