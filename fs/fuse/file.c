@@ -690,13 +690,13 @@ static void fuse_writepages_insert(struct fuse_inode *fi,
  * between filemap_fdatawrite_range() and filemap_fdatawait_range*() over its
  * range (FUSE_PROMOTE_REVOKE), or a task in fuse_wait_on_page_writeback() for
  * one page, which may hold the IO range lock a revoke needs
- * (FUSE_PROMOTE_PAGE_WAIT). Move the queued WRITEs of that range to the head
- * of their io-uring queue, so the waiter waits for them and not for the whole
- * writeback backlog of the connection (RED-57013). Promoted WRITEs keep their
- * relative order: they are moved from the lowest index up. A long range is
- * walked in batches, dropping fi->lock in between, so the caller must be able
- * to sleep. @reason only tells the fuse_writeback_promote tracepoint which caller
- * it was.
+ * (FUSE_PROMOTE_PAGE_WAIT). Move the queued WRITEs of that range to the
+ * priority list of their io-uring queue, so the waiter waits for them and for
+ * the other requests a task waits on, not for the whole writeback backlog of
+ * the connection (RED-57013). Promoted WRITEs keep their relative order: they
+ * are moved from the lowest index up. A long range is walked in batches,
+ * dropping fi->lock in between, so the caller must be able to sleep. @reason
+ * only tells the fuse_writeback_promote tracepoint which caller it was.
  */
 void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 			    unsigned int reason)
