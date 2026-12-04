@@ -200,6 +200,31 @@ TRACE_EVENT(fuse_writeback_promote,
 		  __entry->unsent)
 );
 
+/*
+ * fuse_send_writepage() could not queue a WRITE with GFP_ATOMIC and retries
+ * without fi->lock. Such a WRITE is not in fi->writepages, so
+ * fuse_writeback_promote() cannot move it ahead of the writeback backlog.
+ */
+TRACE_EVENT(fuse_writepage_nomem,
+	TP_PROTO(struct inode *inode, pgoff_t index, unsigned int num_pages),
+	TP_ARGS(inode, index, num_pages),
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(pgoff_t,	index)
+		__field(unsigned int,	num_pages)
+	),
+	TP_fast_assign(
+		__entry->connection	= get_fuse_conn(inode)->dev;
+		__entry->nodeid		= get_node_id(inode);
+		__entry->index		= index;
+		__entry->num_pages	= num_pages;
+	),
+	TP_printk("connection %u nodeid %llu pages %lu+%u",
+		  __entry->connection, __entry->nodeid, __entry->index,
+		  __entry->num_pages)
+);
+
 #define FUSE_ISIZE_REASONS				\
 	EM( FUSE_ISIZE_WRITE_CLAIM,	"write_claim")	\
 	EM( FUSE_ISIZE_WRITE_RETRACT,	"write_retract")\
