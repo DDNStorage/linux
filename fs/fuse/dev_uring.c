@@ -1992,6 +1992,7 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 	}
 
 	set_bit(FR_URING, &req->flags);
+	set_bit(FR_URING_BQ, &req->flags);
 	req->ring_queue = queue;
 	if (fuse_uring_req_critical(req))
 		list_add_tail(&req->list, &queue->fuse_req_bg_crit_queue);
@@ -2043,7 +2044,13 @@ int fuse_uring_promote_req(struct fuse_req *req)
 
 	if (!queue || !test_bit(FR_URING, &req->flags))
 		return FUSE_URING_PROMOTE_NONE;
-	if (!test_bit(FR_BACKGROUND, &req->flags) ||
+	/*
+	 * Only bg requests this ring queued itself: one that flush_bg_queue()
+	 * sent after the ring became ready is on fuse_req_queue without
+	 * FR_URING_CRITICAL, and already counted in fc->active_background, so
+	 * readmitting it would count it twice.
+	 */
+	if (!test_bit(FR_URING_BQ, &req->flags) ||
 	    !fuse_uring_req_critical(req))
 		return FUSE_URING_PROMOTE_NONE;
 
