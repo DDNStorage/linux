@@ -862,6 +862,12 @@ void fuse_writeback_promote(struct inode *inode, loff_t start, loff_t end,
 		found++;
 		/* stable under fi->lock; READ_ONCE pairs with fuse_args_to_req() */
 		req = READ_ONCE(wpa->ia.ap.args.req);
+		/*
+		 * Not sent yet: on fi->queued_writes while fuse_set_nowrite()
+		 * holds writes back for fsync or truncate. It is sent at the
+		 * tail of the backlog when fuse_release_nowrite() lets go, and
+		 * is not promoted. Rare; the tracepoint counts it as unsent.
+		 */
 		if (!req) {
 			unsent++;
 			goto next;
