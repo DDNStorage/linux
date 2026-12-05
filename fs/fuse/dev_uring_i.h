@@ -104,8 +104,9 @@ struct fuse_ring_queue {
 
 	/*
 	 * requests a task is blocked on, promoted WRITEs and synchronous
-	 * critical requests, waiting for an entry slot. Served in order,
-	 * before fuse_req_queue.
+	 * critical requests, waiting for an entry slot. Served in order and
+	 * ahead of fuse_req_queue, but at most FUSE_URING_PRIO_BURST in a row
+	 * while fuse_req_queue has requests, see fuse_uring_next_queued().
 	 */
 	struct list_head fuse_req_prio_queue;
 
@@ -154,6 +155,12 @@ struct fuse_ring_queue {
 	 * see fuse_uring_flush_queue().
 	 */
 	bool noncrit_bg_turn;
+
+	/*
+	 * requests given an entry from fuse_req_prio_queue in a row while
+	 * fuse_req_queue had requests
+	 */
+	unsigned int prio_streak;
 
 	bool stopped;
 };
