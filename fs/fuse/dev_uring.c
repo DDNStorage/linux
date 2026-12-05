@@ -163,17 +163,31 @@ static void fuse_uring_flush_queue_bg_crit(struct fuse_ring_queue *queue)
 }
 
 /*
+ * Priority requests given an entry in a row while fuse_req_queue waits. Then
+ * the head of fuse_req_queue gets the next one, so a stream of synchronous
+ * critical requests, such as buffered reads that miss the cache, cannot stop
+ * writeback.
+ */
+#define FUSE_URING_PRIO_BURST	4
+
+/*
  * The next request for an entry: requests a task is blocked on first, then
- * the rest, each in the order queued.
+ * the rest, each in the order queued. After FUSE_URING_PRIO_BURST priority
+ * requests in a row, one from fuse_req_queue goes first.
  */
 static struct fuse_req *fuse_uring_next_queued(struct fuse_ring_queue *queue)
 {
+	struct fuse_req *prio, *req;
+
 	lockdep_assert_held(&queue->lock);
 
-	return list_first_entry_or_null(&queue->fuse_req_prio_queue,
-					struct fuse_req, list) ?:
-	       list_first_entry_or_null(&queue->fuse_req_queue,
+	prio = list_first_entry_or_null(&queue->fuse_req_prio_queue,
 					struct fuse_req, list);
+	req = list_first_entry_or_null(&queue->fuse_req_queue,
+				       struct fuse_req, list);
+	if (prio && (!req || queue->prio_streak < FUSE_URING_PRIO_BURST))
+		return prio;
+	return req;
 }
 
 /*
@@ -1244,6 +1258,13 @@ static void fuse_uring_add_req_to_ring_ent(struct fuse_ring_ent *ent,
 		pr_warn("%s qid=%d state=%d\n", __func__, ent->queue->qid,
 			ent->state);
 	}
+
+	/* only requests from fuse_req_prio_queue carry FR_URING_PRIO here */
+	if (test_bit(FR_URING_PRIO, &req->flags) &&
+	    !list_empty(&queue->fuse_req_queue))
+		queue->prio_streak++;
+	else
+		queue->prio_streak = 0;
 
 	clear_bit(FR_PENDING, &req->flags);
 	ent->fuse_req = req;
