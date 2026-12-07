@@ -185,6 +185,19 @@ struct fuse_inode {
 	/** Version of last attribute change */
 	u64 attr_version;
 
+	/*
+	 * Bumped under fi->lock on a whole-file invalidate, the shape a
+	 * remote truncate takes.  See fuse_cache_write_iter().
+	 */
+	u64 size_gen;
+
+	/*
+	 * size_gen as of the last size a buffered write fetched from the
+	 * server, so a write fetches it only after a whole-file invalidate.
+	 * See fuse_cache_write_iter().
+	 */
+	u64 write_size_gen;
+
 	union {
 		/* read/write io cache (regular file only) */
 		struct {
@@ -1343,6 +1356,12 @@ static inline int invalid_nodeid(u64 nodeid)
 static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
 {
 	return atomic64_read(&fc->attr_version);
+}
+
+static inline void fuse_bump_size_gen(struct fuse_inode *fi)
+{
+	lockdep_assert_held(&fi->lock);
+	WRITE_ONCE(fi->size_gen, fi->size_gen + 1);
 }
 
 static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)

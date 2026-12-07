@@ -2500,7 +2500,8 @@ static void fuse_write_behind(struct file *file, loff_t pos, size_t len,
 static void fuse_write_grant_ahead(struct file *out, loff_t pos, size_t len);
 static void fuse_write_run_advance(struct file *out, loff_t pos, loff_t next);
 
-static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
+static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from,
+				       bool *size_moved)
 {
 	struct file *file = iocb->ki_filp;
 	struct mnt_idmap *idmap = file_mnt_idmap(file);
@@ -2521,6 +2522,7 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	bool exclusive = true;
 	loff_t dlm_pos = 0;
 	size_t dlm_len = 0;
+	u64 size_gen = READ_ONCE(fi->size_gen);
 
 	/*
 	 * The inode may have been latched into forced direct IO -- by a
@@ -2550,9 +2552,39 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		 */
 		u32 request_mask = (file->f_flags & O_APPEND) ?
 				   (STATX_SIZE | STATX_MODE) : STATX_MODE;
+
+		/*
+		 * Under DLM a remote truncate reaches us as a whole-file
+		 * invalidate, which marks the size stale but leaves i_size
+		 * at the old, larger value.  This write decides from i_size
+		 * whether it extends the file, and writeback crops the EOF
+		 * folio at i_size.  A write ending below a stale i_size
+		 * would claim no extension and send its last folio whole,
+		 * growing the server's size to the page boundary with zeros
+		 * past the real EOF.
+		 *
+		 * So fetch the size after a whole-file invalidate.  It has
+		 * to happen here, before any lock is taken: the server reads
+		 * an exact size under a sattr PR lock, which conflicts with
+		 * the CW lock behind our own write grant, and revoking that
+		 * would invalidate our range lock while we wait on the reply.
+		 * Here the request is no different from a stat().  A size_gen
+		 * that moves again before the write's range lock is LOCKED
+		 * sends the write back here; see fuse_cache_write_iter().
+		 */
+		bool fetch_size = fc->dlm &&
+				  size_gen != READ_ONCE(fi->write_size_gen) &&
+				  (READ_ONCE(fi->inval_mask) & STATX_SIZE);
+
+		if (fetch_size)
+			request_mask |= STATX_SIZE;
 		err = fuse_update_attributes(mapping->host, file, request_mask);
 		if (err)
 			return err;
+		WRITE_ONCE(fi->write_size_gen, size_gen);
+		if (fetch_size)
+			trace_fuse_write_size_check(inode, size_gen,
+						    READ_ONCE(fi->size_gen), false);
 
 		/*
 		 * A write that drops suid/sgid goes down the writethrough
@@ -2886,6 +2918,25 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 				written = err;
 				goto wb_out;
 			}
+
+			/*
+			 * A whole-file invalidate since the size check at the
+			 * top may be a remote truncate that landed before our
+			 * grant, leaving i_size stale again.  A truncate below
+			 * the end of this write can no longer land now: it has
+			 * to revoke our grant, and the LOCKED range lock holds
+			 * that off.  Nothing has been copied yet, so drop the
+			 * locks and start over to fetch the size.
+			 */
+			if (size_moved && READ_ONCE(fi->size_gen) != size_gen) {
+				trace_fuse_write_size_check(inode, size_gen,
+							    READ_ONCE(fi->size_gen),
+							    true);
+				fuse_range_lock_release(fi, &rlock);
+				fuse_cache_wr_unlock(inode, exclusive);
+				*size_moved = true;
+				return 0;
+			}
 		}
 
 		if (fuse_inode_force_dio(inode)) {
@@ -3014,6 +3065,29 @@ out:
 		written = generic_write_sync(iocb, written);
 
 	return written ? written : err;
+}
+
+/*
+ * Retries left for a buffered write whose size check went stale before its
+ * range lock was LOCKED.  Each retry follows a whole-file invalidate, so a
+ * write keeps losing only to a stream of them; the last try skips the check
+ * rather than starve, and is no worse than before the check existed.
+ */
+#define FUSE_WRITE_SIZE_RETRIES	3
+
+static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	int tries = FUSE_WRITE_SIZE_RETRIES;
+	bool size_moved;
+	ssize_t ret;
+
+	do {
+		size_moved = false;
+		ret = __fuse_cache_write_iter(iocb, from,
+					      tries ? &size_moved : NULL);
+	} while (size_moved && tries--);
+
+	return ret;
 }
 
 static inline unsigned long fuse_get_user_addr(const struct iov_iter *ii)
