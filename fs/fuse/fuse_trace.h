@@ -272,6 +272,40 @@ TRACE_EVENT(fuse_isize_change,
 		  __print_symbolic(__entry->reason, FUSE_ISIZE_REASONS))
 );
 
+/*
+ * A buffered write under DLM that fetched the size after a whole-file
+ * invalidate (retry false), or that saw size_gen move again before its range
+ * lock was LOCKED and starts over (retry true).  See fuse_wb_cache_write_iter().
+ */
+TRACE_EVENT(fuse_write_size_check,
+	TP_PROTO(struct inode *inode, u64 size_gen, u64 cur_gen, bool retry),
+
+	TP_ARGS(inode, size_gen, cur_gen, retry),
+
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(uint64_t,	size_gen)
+		__field(uint64_t,	cur_gen)
+		__field(loff_t,		i_size)
+		__field(bool,		retry)
+	),
+
+	TP_fast_assign(
+		__entry->connection	=	get_fuse_conn(inode)->dev;
+		__entry->nodeid		=	get_fuse_inode(inode)->nodeid;
+		__entry->size_gen	=	size_gen;
+		__entry->cur_gen	=	cur_gen;
+		__entry->i_size		=	i_size_read(inode);
+		__entry->retry		=	retry;
+	),
+
+	TP_printk("connection %u nodeid %llu size_gen %llu -> %llu i_size %lld (%s)",
+		  __entry->connection, __entry->nodeid, __entry->size_gen,
+		  __entry->cur_gen, __entry->i_size,
+		  __entry->retry ? "retry" : "fetched")
+);
+
 TRACE_EVENT(fuse_writeback_range,
 	TP_PROTO(struct inode *inode, u64 pos, unsigned int len,
 		 u64 end_pos, unsigned int send_len),
