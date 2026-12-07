@@ -2546,7 +2546,8 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 	bool exclusive = true;
 	loff_t dlm_pos = 0;
 	size_t dlm_len = 0;
-	u64 size_gen = READ_ONCE(fi->size_gen);
+	/* Ordered before the inval_mask test below; see fuse_bump_size_gen(). */
+	u64 size_gen = smp_load_acquire(&fi->size_gen);
 
 	/*
 	 * The inode may have been latched into forced direct IO -- by a

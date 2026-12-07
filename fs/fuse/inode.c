@@ -1075,9 +1075,14 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	/*
 	 * A remote truncate reaches us as a whole-file invalidate; a buffered
 	 * write fetches the size after one (see fuse_cache_write_iter()).
+	 * Mark the size stale before the bump: a write that sees the new
+	 * size_gen must also see STATX_SIZE in inval_mask, or it records the
+	 * generation as fetched without asking the server.
 	 */
-	if (offset <= 0 && len <= 0)
+	if (offset <= 0 && len <= 0) {
+		fuse_invalidate_attr_mask(inode, STATX_SIZE);
 		fuse_bump_size_gen(fi);
+	}
 	spin_unlock(&fi->lock);
 
 	if (fc->inval_inode_entries)

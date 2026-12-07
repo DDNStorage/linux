@@ -1363,7 +1363,8 @@ static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
 static inline void fuse_bump_size_gen(struct fuse_inode *fi)
 {
 	lockdep_assert_held(&fi->lock);
-	WRITE_ONCE(fi->size_gen, fi->size_gen + 1);
+	/* Pairs with smp_load_acquire() in fuse_cache_write_iter(). */
+	smp_store_release(&fi->size_gen, fi->size_gen + 1);
 }
 
 static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)
