@@ -2962,8 +2962,7 @@ static ssize_t __fuse_wb_cache_write_iter(struct kiocb *iocb,
 	 * that moves again before the write's range lock is LOCKED
 	 * sends the write back here; see fuse_wb_cache_write_iter().
 	 */
-	fetch_size = fc->dlm &&
-		     size_gen != READ_ONCE(fi->write_size_gen) &&
+	fetch_size = size_gen != READ_ONCE(fi->write_size_gen) &&
 		     (READ_ONCE(fi->inval_mask) & STATX_SIZE);
 
 	if (fetch_size)
