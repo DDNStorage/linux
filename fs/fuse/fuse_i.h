@@ -205,6 +205,13 @@ struct fuse_inode {
 	 */
 	u64 size_gen;
 
+	/*
+	 * size_gen as of the last size a buffered write fetched from the
+	 * server, so a write fetches it only after a whole-file invalidate.
+	 * See fuse_cache_write_iter().
+	 */
+	u64 write_size_gen;
+
 	union {
 		/* read/write io cache (regular file only) */
 		struct {
