@@ -2899,7 +2899,7 @@ static void fuse_write_run_advance(struct file *out, loff_t pos, loff_t next);
 
 static ssize_t __fuse_wb_cache_write_iter(struct kiocb *iocb,
 					  struct iov_iter *from,
-					  bool *size_moved)
+					  bool *size_moved, int *stream_seen)
 {
 	struct file *file = iocb->ki_filp;
 	struct mnt_idmap *idmap = file_mnt_idmap(file);
@@ -3013,9 +3013,18 @@ static ssize_t __fuse_wb_cache_write_iter(struct kiocb *iocb,
 	 * max_write requests.  iter_file_splice_write() passes it as a bvec in
 	 * a sync kiocb; io_uring's registered buffers are bvecs in an async
 	 * one and remain records.
+	 *
+	 * One write(2) is one record, however many passes the size check in
+	 * fuse_wb_cache_write_iter() sends it through: fold it in on the first
+	 * pass only and keep that answer for the others.  Counting every pass
+	 * made a single record look like a stream of them.
 	 */
-	if (writeback && !(iov_iter_is_bvec(from) && is_sync_kiocb(iocb)))
-		stream = fuse_write_stream_update(fi, iov_iter_count(from));
+	if (writeback && !(iov_iter_is_bvec(from) && is_sync_kiocb(iocb))) {
+		if (*stream_seen < 0)
+			*stream_seen = fuse_write_stream_update(fi,
+							iov_iter_count(from));
+		stream = *stream_seen;
+	}
 
 	/*
 	 * A streamed write of FUSE_WRITE_STREAM_MIN or more is written through
@@ -3318,8 +3327,14 @@ static ssize_t __fuse_wb_cache_write_iter(struct kiocb *iocb,
 		 * range this node holds the DLM lock for.  A server taking the
 		 * lock for the write, as it does for one without the flag,
 		 * would wait for the lock we are holding across the request.
+		 *
+		 * The server does not stamp a FUSE_WRITE_CACHE write: the
+		 * times are ours, as for a cached write, and reach the server
+		 * through ->write_inode() once the stamp has dirtied the inode.
 		 */
 		written = fuse_perform_write(iocb, from, FUSE_WRITE_CACHE);
+		if (written > 0)
+			fuse_cached_write_update_time(inode);
 	} else if (writeback) {
 		loff_t pos = iocb->ki_pos;
 		loff_t end = pos + count;
@@ -3428,13 +3443,16 @@ static ssize_t fuse_wb_cache_write_iter(struct kiocb *iocb,
 					struct iov_iter *from)
 {
 	int tries = FUSE_WRITE_SIZE_RETRIES;
+	/* < 0 until the first pass has folded the write into the stream mean */
+	int stream_seen = -1;
 	bool size_moved;
 	ssize_t ret;
 
 	do {
 		size_moved = false;
 		ret = __fuse_wb_cache_write_iter(iocb, from,
-						 tries ? &size_moved : NULL);
+						 tries ? &size_moved : NULL,
+						 &stream_seen);
 	} while (size_moved && tries--);
 
 	return ret;
