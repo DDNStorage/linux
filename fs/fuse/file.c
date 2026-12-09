@@ -4649,6 +4649,13 @@ static bool fuse_fault_needs_read(struct inode *inode, pgoff_t index)
  * deliberately NOT shrunk here (no fuse_short_read()), to keep this
  * reader free of attribute side effects.
  *
+ * A folio dirty or under writeback when the READ is sent holds data
+ * the reply may predate.  An invalidation can write it back and drop
+ * it while the READ is out, and installing the reply then would
+ * revert the written data.  Such indexes are set in @skipp and must
+ * not be installed.  A clean folio cannot be redirtied while the
+ * caller's range lock is INIT, so the reply is as new as it.
+ *
  * On success returns the number of folios in @folios (>= 1, @index
  * always covered) and sets @basep to the first folio's page index;
  * negative error otherwise.
@@ -4656,7 +4663,8 @@ static bool fuse_fault_needs_read(struct inode *inode, pgoff_t index)
 static int fuse_fault_read_private_folios(struct file *file,
 					  struct inode *inode,
 					  pgoff_t index, pgoff_t *basep,
-					  struct folio **folios)
+					  struct folio **folios,
+					  unsigned long *skipp)
 {
 	struct fuse_mount *fm = get_fuse_mount(inode);
 	struct fuse_page_desc descs[FUSE_FAULT_BATCH_PAGES];
@@ -4703,6 +4711,18 @@ static int fuse_fault_read_private_folios(struct file *file,
 		descs[nr - 1].length--;
 	}
 
+	*skipp = 0;
+	for (i = 0; i < nr; i++) {
+		struct folio *folio = filemap_get_folio(inode->i_mapping,
+							base + i);
+
+		if (IS_ERR(folio))
+			continue;
+		if (folio_test_dirty(folio) || folio_test_writeback(folio))
+			__set_bit(i, skipp);
+		folio_put(folio);
+	}
+
 	fuse_read_args_fill(&ia, file, pos, count, FUSE_READ);
 	fuse_cached_read_clear(file_inode(file));
 	res = fuse_simple_request(fm, &ia.ap.args);
@@ -4735,7 +4755,8 @@ static int fuse_fault_read_private_folios(struct file *file,
  * losing the trylock means a read IS in flight, which resolves the
  * index on its own.  Does not consume the caller's reference.
  *
- * No freshness test gates the install, deliberately.  The server
+ * No freshness test gates the install, deliberately; the caller only
+ * leaves out indexes that were dirty when the READ was sent.  The server
  * revokes this client's own grant to serve the private READ (it does
  * not exempt the requester), so the READ's own revoke notification is
  * in flight more or less whenever this is called, and any
@@ -4978,18 +4999,19 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				    fuse_fault_needs_read(inode,
 							  vmf->pgoff)) {
 					struct folio *folios[FUSE_FAULT_BATCH_PAGES];
+					unsigned long skip;
 					pgoff_t fbase;
 					int nr, i;
 
 					fuse_range_lock_mark_init(fi, &rlock);
 					nr = fuse_fault_read_private_folios(
 						file, inode, vmf->pgoff,
-						&fbase, folios);
+						&fbase, folios, &skip);
 					if (nr > 0) {
 						bool locked = !fuse_range_lock_mark_locked(fi, &rlock);
 
 						for (i = 0; i < nr; i++) {
-							if (locked)
+							if (locked && !test_bit(i, &skip))
 								fuse_fault_install_folio(inode, folios[i], fbase + i);
 							folio_put(folios[i]);
 						}
@@ -5045,6 +5067,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 
 		for (tries = 0; ; tries++) {
 			struct folio *folios[FUSE_FAULT_BATCH_PAGES];
+			unsigned long skip;
 			pgoff_t fbase;
 			int nr, i;
 
@@ -5094,7 +5117,8 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			fuse_range_lock_mark_init(fi, &rlock);
 			nr = fuse_fault_read_private_folios(file, inode,
 							    vmf->pgoff,
-							    &fbase, folios);
+							    &fbase, folios,
+							    &skip);
 			if (nr < 0) {
 				/*
 				 * -EDEADLK/-EAGAIN is the server bouncing
@@ -5127,8 +5151,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				return vmf_error(err);
 			}
 			for (i = 0; i < nr; i++) {
-				fuse_fault_install_folio(inode, folios[i],
-							 fbase + i);
+				if (!test_bit(i, &skip))
+					fuse_fault_install_folio(inode,
+								 folios[i],
+								 fbase + i);
 				folio_put(folios[i]);
 			}
 			/*
