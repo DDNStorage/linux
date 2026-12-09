@@ -5074,8 +5074,19 @@ static int fuse_fault_read_private_folios(struct file *file,
 
 		if (IS_ERR(folio))
 			continue;
-		if (folio_test_dirty(folio) || folio_test_writeback(folio))
+		/*
+		 * Writeback clears the dirty flag before it sets the
+		 * writeback flag and holds the folio lock in between, so
+		 * test both under the lock.  A busy lock may be that gap.
+		 */
+		if (!folio_trylock(folio)) {
 			__set_bit(i, skipp);
+		} else {
+			if (folio_test_dirty(folio) ||
+			    folio_test_writeback(folio))
+				__set_bit(i, skipp);
+			folio_unlock(folio);
+		}
 		folio_put(folio);
 	}
 
