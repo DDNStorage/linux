@@ -4774,7 +4774,7 @@ static int fuse_fault_read_private_folios(struct file *file,
  * index on its own.  Does not consume the caller's reference.
  *
  * No freshness test gates the install, deliberately; the caller only
- * leaves out indexes that were dirty when the READ was sent.  The server
+ * leaves out what fuse_fault_read_private_folios() marked.  The server
  * revokes this client's own grant to serve the private READ (it does
  * not exempt the requester), so the READ's own revoke notification is
  * in flight more or less whenever this is called, and any
