@@ -2588,16 +2588,26 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		 * growing the server's size to the page boundary with zeros
 		 * past the real EOF.
 		 *
-		 * So fetch the size after a whole-file invalidate.  It has
-		 * to happen here, before any lock is taken: the server reads
-		 * an exact size under a sattr PR lock, which conflicts with
-		 * the CW lock behind our own write grant, and revoking that
-		 * would invalidate our range lock while we wait on the reply.
-		 * Here the request is no different from a stat().  A size_gen
-		 * that moves again before the write's range lock is LOCKED
-		 * sends the write back here; see fuse_cache_write_iter().
+		 * So fetch the size after a whole-file invalidate, but only
+		 * for a write ending below i_size: one ending at or past it
+		 * extends the file whatever the real size is.  A lone writer
+		 * gets such an invalidate from its own write grant, which
+		 * revokes the sattr lock its last STATX took, and would
+		 * otherwise fetch on every append.  O_APPEND asks for the
+		 * size anyway.
+		 *
+		 * The fetch has to happen here, before any lock is taken: the
+		 * server reads an exact size under a sattr PR lock, which
+		 * conflicts with the CW lock behind our own write grant, and
+		 * revoking that would invalidate our range lock while we wait
+		 * on the reply.  Here the request is no different from a
+		 * stat().  A size_gen that moves again before the write's
+		 * range lock is LOCKED sends such a write back here; see
+		 * fuse_cache_write_iter().
 		 */
-		bool fetch_size = fc->dlm &&
+		bool fetch_size = fc->dlm && !(file->f_flags & O_APPEND) &&
+				  iocb->ki_pos + (loff_t)iov_iter_count(from) <
+					  i_size_read(inode) &&
 				  size_gen != READ_ONCE(fi->write_size_gen) &&
 				  (READ_ONCE(fi->inval_mask) & STATX_SIZE);
 
@@ -2606,10 +2616,15 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		err = fuse_update_attributes(mapping->host, file, request_mask);
 		if (err)
 			return err;
-		WRITE_ONCE(fi->write_size_gen, size_gen);
-		if (fetch_size)
+		/*
+		 * Recorded only on a fetch: a write that skipped it must
+		 * leave the fetch to a later one that ends below i_size.
+		 */
+		if (fetch_size) {
+			WRITE_ONCE(fi->write_size_gen, size_gen);
 			trace_fuse_write_size_check(inode, size_gen,
 						    READ_ONCE(fi->size_gen), false);
+		}
 
 		/*
 		 * A write that drops suid/sgid goes down the writethrough
@@ -2959,10 +2974,14 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 			 * grant, leaving i_size stale again.  A truncate below
 			 * the end of this write can no longer land now: it has
 			 * to revoke our grant, and the LOCKED range lock holds
-			 * that off.  Nothing has been copied yet, so drop the
-			 * locks and start over to fetch the size.
+			 * that off.  Nothing has been copied yet, so a write
+			 * ending below i_size drops the locks and starts over
+			 * to fetch the size; any other does not need it.
 			 */
-			if (size_moved && READ_ONCE(fi->size_gen) != size_gen) {
+			if (size_moved &&
+			    READ_ONCE(fi->size_gen) != size_gen &&
+			    iocb->ki_pos + (loff_t)iov_iter_count(from) <
+				    i_size_read(inode)) {
 				trace_fuse_write_size_check(inode, size_gen,
 							    READ_ONCE(fi->size_gen),
 							    true);
