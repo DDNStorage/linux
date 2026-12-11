@@ -1096,10 +1096,53 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	 * Mark the size stale before the bump: a write that sees the new
 	 * size_gen must also see STATX_SIZE in inval_mask, or it records the
 	 * generation as fetched without asking the server.
+	 *
+	 * Our own write paths cause whole-file invalidates as well.  The
+	 * server reads the size under its sattr lock in PR mode and backs a
+	 * write grant with the same lock in CW mode.  The two conflict, so
+	 * our size fetch revokes the lock our write grants rest on, and our
+	 * write lock request revokes the one the fetch, or a stat(), left
+	 * us.  Those are not truncates, and bumping size_gen for them made
+	 * every write fetch the size and retry.  They leave size_gen alone.
+	 * The size is still marked stale, and read_size_gen still moves: a
+	 * read reply dropped for nothing costs nothing.
+	 *
+	 * The server sends (0, 0) for a revoked sattr lock under which it
+	 * gave us a range grant, read or write, and (-1, 0) for one under
+	 * which it gave none, and for a revoked inode lock.  So the fetch
+	 * causes (0, 0) and the write lock request (-1, 0), and an invalidate
+	 * of the shape a request in flight causes is taken for its own.
+	 *
+	 * Not recognised: the revoke by a write lock request when a read
+	 * grant was given under the lock it revokes, which arrives as (0, 0).
+	 * It bumps size_gen and may cost a write one more pass.  Taking a
+	 * (0, 0) for the write lock request's own would hide every remote
+	 * truncate that lands while one is in flight.
+	 *
+	 * A remote truncate in the shape of a request in flight is taken for
+	 * that request's own:
+	 *
+	 * - (0, 0) during a size fetch.  The fetch reads the size after the
+	 *   truncate, or its reply is dropped for the attr_version bump above
+	 *   and it asks again.  A fetch that ends with the size still marked
+	 *   stale records nothing, so the next write asks once more; see
+	 *   fuse_cache_write_iter().
+	 *
+	 * - (-1, 0) during a write lock request, so with no range grant under
+	 *   our sattr lock: the first IO on the inode, or the first after a
+	 *   revoke, our own size fetch's included.  This one is missed.
+	 *   Writes keep the stale i_size until size_gen moves again, as
+	 *   before the size check existed.
 	 */
 	if (offset <= 0 && len <= 0) {
+		bool own = offset == 0 ? atomic_read(&fi->write_self_fetch) :
+					 atomic_read(&fi->write_self_lock);
+
 		fuse_invalidate_attr_mask(inode, STATX_SIZE);
-		fuse_bump_size_gen(fi);
+		if (own)
+			fuse_bump_read_size_gen(fi);
+		else
+			fuse_bump_size_gen(fi);
 	}
 	spin_unlock(&fi->lock);
 
