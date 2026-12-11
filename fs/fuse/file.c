@@ -2590,11 +2590,10 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		 *
 		 * So fetch the size after a whole-file invalidate, but only
 		 * for a write ending below i_size: one ending at or past it
-		 * extends the file whatever the real size is.  A lone writer
-		 * gets such an invalidate from its own write grant, which
-		 * revokes the sattr lock its last STATX took, and would
-		 * otherwise fetch on every append.  O_APPEND asks for the
-		 * size anyway.
+		 * extends the file whatever the real size is.  O_APPEND asks
+		 * for the size anyway.  The invalidates this node's own
+		 * write requests cause do not move size_gen; see
+		 * fuse_reverse_inval_inode().
 		 *
 		 * The fetch has to happen here, before any lock is taken: the
 		 * server reads an exact size under a sattr PR lock, which
@@ -2611,17 +2610,60 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 				  size_gen != READ_ONCE(fi->write_size_gen) &&
 				  (READ_ONCE(fi->inval_mask) & STATX_SIZE);
 
+		bool fetched = false;
+		bool ask_size;
+
 		if (fetch_size)
 			request_mask |= STATX_SIZE;
+		/*
+		 * Raised for a refresh that asks for the size alone: the
+		 * fetch, and the one of an O_APPEND write.  The mode refresh
+		 * of any other write revokes nothing of ours, and a
+		 * whole-file invalidate that lands during it is not our own.
+		 */
+		ask_size = request_mask & STATX_SIZE;
+		if (ask_size)
+			atomic_inc(&fi->write_self_fetch);
 		err = fuse_update_attributes(mapping->host, file, request_mask);
+		/*
+		 * Reading the size revokes our own CW write grant, if we hold
+		 * one.  The revoke reaches us before the reply and bumps
+		 * attr_version, so fuse_change_attributes() drops the reply
+		 * and the size stays stale.  The grant is gone by then, so
+		 * asking once more gets an answer that is applied, unless
+		 * another writer has taken a grant in between.  The revoke
+		 * leaves size_gen alone; see fuse_reverse_inval_inode().
+		 */
+		if (!err && fetch_size &&
+		    (READ_ONCE(fi->inval_mask) & STATX_SIZE))
+			err = fuse_update_attributes(mapping->host, file,
+						     request_mask);
+		if (ask_size) {
+			/*
+			 * Under fi->lock, which fuse_reverse_inval_inode()
+			 * holds to mark the size stale and to test the count:
+			 * an invalidate taken for this request's own has
+			 * marked the size stale by the time the count drops.
+			 */
+			spin_lock(&fi->lock);
+			atomic_dec(&fi->write_self_fetch);
+			fetched = !(fi->inval_mask & STATX_SIZE);
+			spin_unlock(&fi->lock);
+		}
 		if (err)
 			return err;
 		/*
 		 * Recorded only on a fetch: a write that skipped it must
 		 * leave the fetch to a later one that ends below i_size.
+		 * And only on a fetch whose reply was applied.  A size left
+		 * stale is one the fetch did not get, or one an invalidate
+		 * has overtaken, a remote truncate taken for the fetch's own
+		 * included.  This write goes on with the i_size it has, and
+		 * the next one that ends below it asks again.
 		 */
 		if (fetch_size) {
-			WRITE_ONCE(fi->write_size_gen, size_gen);
+			if (fetched)
+				WRITE_ONCE(fi->write_size_gen, size_gen);
 			trace_fuse_write_size_check(inode, size_gen,
 						    READ_ONCE(fi->size_gen), false);
 		}
@@ -2969,14 +3011,17 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 			}
 
 			/*
-			 * A whole-file invalidate since the size check at the
-			 * top may be a remote truncate that landed before our
-			 * grant, leaving i_size stale again.  A truncate below
-			 * the end of this write can no longer land now: it has
-			 * to revoke our grant, and the LOCKED range lock holds
-			 * that off.  Nothing has been copied yet, so a write
-			 * ending below i_size drops the locks and starts over
-			 * to fetch the size; any other does not need it.
+			 * A size_gen bump since the size check at the top may
+			 * be a remote truncate that landed before our grant,
+			 * leaving i_size stale again.  The invalidates this
+			 * write's own requests cause do not bump it;
+			 * fuse_reverse_inval_inode() names the remote truncate
+			 * that this misses.  A truncate below the end of this
+			 * write can no longer land now: it has to revoke our
+			 * grant, and the LOCKED range lock holds that off.
+			 * Nothing has been copied yet, so a write ending below
+			 * i_size drops the locks and starts over to fetch the
+			 * size; any other does not need it.
 			 */
 			if (size_moved &&
 			    READ_ONCE(fi->size_gen) != size_gen &&
@@ -4482,6 +4527,7 @@ static int fuse_get_page_mkwrite_lock(struct file *file, loff_t offset, size_t l
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
 	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_inode *fi = get_fuse_inode(inode);
 	struct fuse_mount *fm = ff->fm;
 
 	FUSE_ARGS(args);
@@ -4507,7 +4553,10 @@ static int fuse_get_page_mkwrite_lock(struct file *file, loff_t offset, size_t l
 	args.out_numargs = 1;
 	args.out_args[0].size = sizeof(outarg);
 	args.out_args[0].value = &outarg;
+	/* A write lock request as well; see fuse_reverse_inval_inode(). */
+	atomic_inc(&fi->write_self_lock);
 	err = fuse_simple_request(fm, &args);
+	atomic_dec(&fi->write_self_lock);
 	if (err == -ENOSYS) {
 		fc->dlm = 0;
 		err = 0;
@@ -4524,7 +4573,7 @@ static int fuse_get_page_mkwrite_lock(struct file *file, loff_t offset, size_t l
 		err = -EINVAL;
 	}
 	if (!err && fc->dlm)
-		fuse_dlm_attr_timeout(get_fuse_inode(inode));
+		fuse_dlm_attr_timeout(fi);
 	return err;
 }
 
