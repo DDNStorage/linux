@@ -275,12 +275,15 @@ TRACE_EVENT(fuse_isize_change,
 /*
  * A buffered write under DLM that fetched the size after a whole-file
  * invalidate (retry false), or that saw size_gen move again before its range
- * lock was LOCKED and starts over (retry true).  See fuse_cache_write_iter().
+ * lock was LOCKED and starts over (retry true).  applied tells whether the
+ * fetch got a size that was applied: one left stale records no write_size_gen.
+ * See fuse_cache_write_iter().
  */
 TRACE_EVENT(fuse_write_size_check,
-	TP_PROTO(struct inode *inode, u64 size_gen, u64 cur_gen, bool retry),
+	TP_PROTO(struct inode *inode, u64 size_gen, u64 cur_gen, bool retry,
+		 bool applied),
 
-	TP_ARGS(inode, size_gen, cur_gen, retry),
+	TP_ARGS(inode, size_gen, cur_gen, retry, applied),
 
 	TP_STRUCT__entry(
 		__field(dev_t,		connection)
@@ -289,6 +292,7 @@ TRACE_EVENT(fuse_write_size_check,
 		__field(uint64_t,	cur_gen)
 		__field(loff_t,		i_size)
 		__field(bool,		retry)
+		__field(bool,		applied)
 	),
 
 	TP_fast_assign(
@@ -298,12 +302,14 @@ TRACE_EVENT(fuse_write_size_check,
 		__entry->cur_gen	=	cur_gen;
 		__entry->i_size		=	i_size_read(inode);
 		__entry->retry		=	retry;
+		__entry->applied	=	applied;
 	),
 
 	TP_printk("connection %u nodeid %llu size_gen %llu -> %llu i_size %lld (%s)",
 		  __entry->connection, __entry->nodeid, __entry->size_gen,
 		  __entry->cur_gen, __entry->i_size,
-		  __entry->retry ? "retry" : "fetched")
+		  __entry->retry ? "retry" :
+		  __entry->applied ? "fetched" : "fetched, size stale")
 );
 
 TRACE_EVENT(fuse_writeback_range,
