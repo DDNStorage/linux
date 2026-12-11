@@ -207,10 +207,22 @@ struct fuse_inode {
 
 	/*
 	 * Bumped under fi->lock whenever the file may have shrunk behind a
-	 * read in flight: a local truncate, or a whole-file invalidate (the
-	 * shape a remote truncate takes).  See fuse_wb_read_size().
+	 * buffered write: a local truncate, or a whole-file invalidate (the
+	 * shape a remote truncate takes) other than one this node's own
+	 * write requests caused (see fuse_reverse_inval_inode()).  See
+	 * fuse_wb_cache_write_iter().
 	 */
 	u64 size_gen;
+
+	/*
+	 * Bumped under fi->lock whenever the file may have shrunk behind a
+	 * read in flight: with size_gen, and for the whole-file invalidates
+	 * size_gen leaves out as well.  A read reply dropped for one of
+	 * those costs nothing, and one applied over a remote truncate taken
+	 * for our own would raise i_size over the truncated range.  See
+	 * fuse_wb_read_size().
+	 */
+	u64 read_size_gen;
 
 	/*
 	 * size_gen as of the last size a buffered write fetched from the
@@ -218,6 +230,28 @@ struct fuse_inode {
 	 * See fuse_wb_cache_write_iter().
 	 */
 	u64 write_size_gen;
+
+	/*
+	 * Requests of this node's own write paths in flight on the inode:
+	 * the size fetch of a buffered write, and the DLM write lock
+	 * requests of a buffered write, of grant-ahead and of a store fault.
+	 * Each takes the server's sattr lock in a mode that conflicts with
+	 * the one the other left us, so the server revokes our own lock to
+	 * serve it, and the revoke reaches fuse_reverse_inval_inode() as a
+	 * whole-file invalidate: (0, 0) for the fetch and (-1, 0) for the
+	 * write lock.  An invalidate of the shape a request in flight causes
+	 * does not move size_gen.
+	 *
+	 * Raised before the request is queued: the release of the queue lock
+	 * orders the increment before the server can see the request, so
+	 * before any invalidate the request causes.  Lowered after the reply:
+	 * the server holds the reply back until the invalidate is done.  That
+	 * is its default with the writeback cache; where it does not wait, an
+	 * invalidate that arrives after the reply bumps size_gen as any other
+	 * does.
+	 */
+	atomic_t write_self_fetch;
+	atomic_t write_self_lock;
 
 	union {
 		/* read/write io cache (regular file only) */
@@ -1398,9 +1432,18 @@ static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
 	return atomic64_read(&fc->attr_version);
 }
 
+/* The file may have shrunk behind a read in flight, but not behind a write. */
+static inline void fuse_bump_read_size_gen(struct fuse_inode *fi)
+{
+	lockdep_assert_held(&fi->lock);
+	/* Read without fi->lock when a READ is sent. */
+	WRITE_ONCE(fi->read_size_gen, fi->read_size_gen + 1);
+}
+
 static inline void fuse_bump_size_gen(struct fuse_inode *fi)
 {
 	lockdep_assert_held(&fi->lock);
+	fuse_bump_read_size_gen(fi);
 	/* Pairs with smp_load_acquire() in fuse_wb_cache_write_iter(). */
 	smp_store_release(&fi->size_gen, fi->size_gen + 1);
 }

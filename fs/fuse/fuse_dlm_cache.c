@@ -960,7 +960,17 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 						 sizeof(outarg.lock);
 		args->out_args[0].value = &outarg;
 		args->complete = fuse_get_dlm_lock_complete;
+		/*
+		 * A write lock request revokes the sattr lock a size fetch or
+		 * a stat() left us; see fuse_reverse_inval_inode().  Raised
+		 * for the request alone, not for the lease requests and the
+		 * range lock waits of this call.
+		 */
+		if (mode == FUSE_PAGE_LOCK_WRITE)
+			atomic_inc(&fi->write_self_lock);
 		err = fuse_simple_request(fm, args);
+		if (mode == FUSE_PAGE_LOCK_WRITE)
+			atomic_dec(&fi->write_self_lock);
 		if (err == -ENOSYS) {
 			/* a server without DLM cannot serve a writeback cache */
 			pr_warn("fuse: server does not implement FUSE_DLM_WB_LOCK, aborting connection\n");
