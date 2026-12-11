@@ -2616,12 +2616,19 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		if (fetch_size)
 			request_mask |= STATX_SIZE;
 		/*
-		 * Raised for a refresh that asks for the size alone: the
-		 * fetch, and the one of an O_APPEND write.  The mode refresh
-		 * of any other write revokes nothing of ours, and a
-		 * whole-file invalidate that lands during it is not our own.
+		 * Raised for a refresh that asks the server for a stale size
+		 * alone: the fetch, and the one of an O_APPEND write.  The
+		 * mode refresh of any other write revokes nothing of ours,
+		 * and a whole-file invalidate that lands during it is not our
+		 * own.  Neither is one that lands while an O_APPEND write
+		 * finds the size valid and sends nothing.  An O_APPEND
+		 * refresh sent only because the attributes timed out goes
+		 * without the count: its own revoke then bumps size_gen,
+		 * which costs a later write one fetch.
 		 */
-		ask_size = request_mask & STATX_SIZE;
+		ask_size = fetch_size ||
+			   ((request_mask & STATX_SIZE) &&
+			    (READ_ONCE(fi->inval_mask) & STATX_SIZE));
 		if (ask_size)
 			atomic_inc(&fi->write_self_fetch);
 		err = fuse_update_attributes(mapping->host, file, request_mask);
@@ -2633,6 +2640,8 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		 * asking once more gets an answer that is applied, unless
 		 * another writer has taken a grant in between.  The revoke
 		 * leaves size_gen alone; see fuse_reverse_inval_inode().
+		 * The test reads inval_mask without fi->lock, as a hint:
+		 * fetched is decided under fi->lock below.
 		 */
 		if (!err && fetch_size &&
 		    (READ_ONCE(fi->inval_mask) & STATX_SIZE))
@@ -2665,7 +2674,8 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 			if (fetched)
 				WRITE_ONCE(fi->write_size_gen, size_gen);
 			trace_fuse_write_size_check(inode, size_gen,
-						    READ_ONCE(fi->size_gen), false);
+						    READ_ONCE(fi->size_gen), false,
+						    fetched);
 		}
 
 		/*
@@ -3029,7 +3039,7 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 				    i_size_read(inode)) {
 				trace_fuse_write_size_check(inode, size_gen,
 							    READ_ONCE(fi->size_gen),
-							    true);
+							    true, false);
 				fuse_range_lock_release(fi, &rlock);
 				fuse_cache_wr_unlock(inode, exclusive);
 				*size_moved = true;
