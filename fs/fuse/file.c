@@ -2646,8 +2646,10 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		 * And only on a fetch whose reply was applied.  A size left
 		 * stale is one the fetch did not get, or one an invalidate
 		 * has overtaken, a remote truncate taken for the fetch's own
-		 * included.  This write goes on with the i_size it has, and
-		 * the next one that ends below it asks again.
+		 * included.  Such a write starts over to ask again, as one
+		 * whose size_gen moves before its range lock is LOCKED does;
+		 * it holds nothing yet.  The last try goes on with the i_size
+		 * it has.
 		 */
 		if (fetch_size) {
 			if (fetched)
@@ -2655,6 +2657,10 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 			trace_fuse_write_size_check(inode, size_gen,
 						    READ_ONCE(fi->size_gen), false,
 						    fetched);
+			if (!fetched && size_moved) {
+				*size_moved = true;
+				return 0;
+			}
 		}
 
 		/*
@@ -3162,10 +3168,11 @@ out:
 }
 
 /*
- * Retries left for a buffered write whose size check went stale before its
- * range lock was LOCKED.  Each retry follows a whole-file invalidate, so a
- * write keeps losing only to a stream of them; the last try skips the check
- * rather than starve, and is no worse than before the check existed.
+ * Retries left for a buffered write whose size fetch was not applied, or
+ * whose size check went stale before its range lock was LOCKED.  Each retry
+ * follows an invalidate, so a write keeps losing only to a stream of them;
+ * the last try goes on with the size it has rather than starve, and is no
+ * worse than before the check existed.
  */
 #define FUSE_WRITE_SIZE_RETRIES	3
 
