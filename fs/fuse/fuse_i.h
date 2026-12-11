@@ -214,10 +214,15 @@ struct fuse_inode {
 	 * Raised before the request is queued: the release of the queue lock
 	 * orders the increment before the server can see the request, so
 	 * before any invalidate the request causes.  Lowered after the reply:
-	 * the server holds the reply back until the invalidate is done.  That
-	 * is its default with the writeback cache; where it does not wait, an
-	 * invalidate that arrives after the reply bumps size_gen as any other
-	 * does.
+	 * the server holds the reply back until the invalidate is done.
+	 *
+	 * The shapes and the wait are the server's defaults with the
+	 * writeback cache, under which it arms page cache invalidation only
+	 * for range grants.  A server that arms it for every lock sends
+	 * (0, 0) for the revoke a write lock request causes as well, and one
+	 * that does not wait sends the invalidate after the reply.  Either
+	 * invalidate moves size_gen as any other does: writes fetch the size
+	 * and retry as often as without the count, and miss nothing more.
 	 */
 	atomic_t write_self_fetch;
 	atomic_t write_self_lock;
