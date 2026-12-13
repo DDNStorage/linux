@@ -32,14 +32,22 @@ MODULE_PARM_DESC(enable_uring,
 /*
  * Send each request to the least loaded io-uring queue of the submitting
  * CPU's NUMA node, by bytes in flight, instead of the queue the CPU maps to.
+ * On by default; queue_balance=0 restores the CPU-to-queue map.
  */
-static bool __read_mostly queue_balance;
+static bool __read_mostly queue_balance = true;
 module_param(queue_balance, bool, 0644);
 MODULE_PARM_DESC(queue_balance,
-		 "Pick the least loaded NUMA-local io-uring queue for each request");
+		 "Pick the least loaded NUMA-local io-uring queue for each request (default on)");
 
 /* Fixed cost of a request on top of its bytes, about one page copy */
 #define FUSE_URING_REQ_LOAD 4096
+
+/*
+ * A foreground request stays on the submitting CPU's queue while that queue
+ * holds no more than this, a couple of small requests, so that metadata
+ * requests keep their locality and large requests still spread.
+ */
+#define FUSE_URING_OWN_LOAD_MAX (FUSE_URING_REQ_LOAD * FUSE_URING_Q_THRESHOLD)
 
 static void fuse_uring_charge(struct fuse_ring_queue *queue,
 			      struct fuse_req *req)
@@ -1916,29 +1924,41 @@ static void fuse_uring_send_prepared_in_task(struct io_tw_req tw_req,
 }
 
 /*
- * The submitting CPU's own queue while it is idle, else the least loaded
- * queue of its NUMA node. The scan starts at the CPU's own position, so CPUs
- * that see the same loads at the same time spread over different queues.
+ * A foreground request goes to the submitting CPU's own queue while that
+ * queue holds at most FUSE_URING_OWN_LOAD_MAX, else to the least loaded queue
+ * of the CPU's NUMA node. A background request, such as writeback, skips the
+ * own queue and takes the least loaded of the node's other queues, which
+ * keeps the own queue free for the CPU's foreground requests, as the
+ * CPU-to-queue map does by moving background requests to cpu + 1. It falls
+ * back to the own queue when the node has no other.
+ *
+ * The scan starts at the CPU's own position (one past it for background
+ * requests), so CPUs that see the same loads at the same time spread over
+ * different queues.
  */
 static struct fuse_ring_queue *
-fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu)
+fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu,
+			   bool background)
 {
-	struct fuse_ring_queue *queue, *best = NULL;
+	struct fuse_ring_queue *own, *queue, *best = NULL;
 	unsigned long load, best_load = ULONG_MAX;
 	int node = cpu_to_node(cpu);
-	unsigned int qid;
+	unsigned int qid, start;
 
 	if (node >= ring->nr_numa_nodes ||
 	    !READ_ONCE(ring->numa_q_map[node].nr_queues))
 		return NULL;
 
-	queue = READ_ONCE(ring->queues[cpu]);
-	if (queue && READ_ONCE(queue->load) == 0)
-		return queue;
+	own = READ_ONCE(ring->queues[cpu]);
+	if (!background && own &&
+	    READ_ONCE(own->load) <= FUSE_URING_OWN_LOAD_MAX)
+		return own;
 
-	for_each_cpu_wrap(qid, ring->numa_q_map[node].registered_q_mask, cpu) {
+	start = background ? (cpu + 1) % ring->max_nr_queues : cpu;
+	for_each_cpu_wrap(qid, ring->numa_q_map[node].registered_q_mask,
+			  start) {
 		queue = READ_ONCE(ring->queues[qid]);
-		if (!queue)
+		if (!queue || (background && queue == own))
 			continue;
 		load = READ_ONCE(queue->load);
 		if (load < best_load) {
@@ -1946,7 +1966,7 @@ fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu)
 			best_load = load;
 		}
 	}
-	return best;
+	return best ? best : own;
 }
 
 static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
@@ -1960,7 +1980,8 @@ static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
 
 	if (READ_ONCE(queue_balance)) {
 		queue = fuse_uring_select_balanced(ring,
-						   cpu % ring->max_nr_queues);
+						   cpu % ring->max_nr_queues,
+						   background);
 		if (queue)
 			return queue;
 	}
