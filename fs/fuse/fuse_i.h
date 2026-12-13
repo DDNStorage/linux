@@ -772,6 +772,8 @@ struct fuse_req {
 #ifdef CONFIG_FUSE_IO_URING
 	void *ring_entry;
 	void *ring_queue;
+	/* load charged to ring_queue, see fuse_uring_charge() */
+	unsigned int ring_load;
 	/** Defers fuse_request_end() to the ring task's task work */
 	struct callback_head ring_end_work;
 #endif

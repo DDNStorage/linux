@@ -29,6 +29,40 @@ MODULE_PARM_DESC(enable_uring,
 /* Number of (re)tries to find a better queue */
 #define FUSE_URING_Q_TRIES 3
 
+/*
+ * Send each request to the least loaded io-uring queue of the submitting
+ * CPU's NUMA node, by bytes in flight, instead of the queue the CPU maps to.
+ */
+static bool __read_mostly queue_balance;
+module_param(queue_balance, bool, 0644);
+MODULE_PARM_DESC(queue_balance,
+		 "Pick the least loaded NUMA-local io-uring queue for each request");
+
+/* Fixed cost of a request on top of its bytes, about one page copy */
+#define FUSE_URING_REQ_LOAD 4096
+
+static void fuse_uring_charge(struct fuse_ring_queue *queue,
+			      struct fuse_req *req)
+{
+	struct fuse_args *args = req->args;
+	unsigned int load = FUSE_URING_REQ_LOAD +
+		fuse_len_args(args->in_numargs,
+			      (struct fuse_arg *)args->in_args) +
+		fuse_len_args(args->out_numargs, args->out_args);
+
+	lockdep_assert_held(&queue->lock);
+	req->ring_load = load;
+	WRITE_ONCE(queue->load, queue->load + load);
+}
+
+static void fuse_uring_uncharge(struct fuse_ring_queue *queue,
+				struct fuse_req *req)
+{
+	lockdep_assert_held(&queue->lock);
+	WRITE_ONCE(queue->load, queue->load - req->ring_load);
+	req->ring_load = 0;
+}
+
 bool fuse_uring_enabled(void)
 {
 	return enable_uring;
@@ -340,6 +374,7 @@ static void __fuse_uring_req_end(struct fuse_ring_ent *ent,
 	spin_lock(&queue->lock);
 	ent->fuse_req = NULL;
 	queue->nr_reqs--;
+	fuse_uring_uncharge(queue, req);
 	list_del_init(&req->list);
 	fuse_uring_end_active(queue, req);
 	spin_unlock(&queue->lock);
@@ -406,6 +441,7 @@ static void fuse_uring_abort_end_queue_requests(struct fuse_ring_queue *queue)
 	list_splice_init(&queue->fuse_req_queue, &req_list);
 	list_splice_init(&queue->fuse_req_fg_queue, &req_list);
 	queue->nr_reqs = 0;
+	WRITE_ONCE(queue->load, 0);
 	spin_unlock(&queue->lock);
 
 	/* must not hold queue lock to avoid order issues with fi->lock */
@@ -1490,6 +1526,7 @@ static int fuse_uring_commit_fetch(struct io_uring_cmd *cmd, int issue_flags,
 		pr_info_ratelimited("qid=%d commit_id %llu state %d",
 				    queue->qid, commit_id, ent->state);
 		queue->nr_reqs--;
+		fuse_uring_uncharge(queue, req);
 		fuse_uring_end_active(queue, req);
 
 		spin_unlock(&queue->lock);
@@ -1878,6 +1915,40 @@ static void fuse_uring_send_prepared_in_task(struct io_tw_req tw_req,
 	fuse_uring_send(ent, cmd, err, issue_flags);
 }
 
+/*
+ * The submitting CPU's own queue while it is idle, else the least loaded
+ * queue of its NUMA node. The scan starts at the CPU's own position, so CPUs
+ * that see the same loads at the same time spread over different queues.
+ */
+static struct fuse_ring_queue *
+fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu)
+{
+	struct fuse_ring_queue *queue, *best = NULL;
+	unsigned long load, best_load = ULONG_MAX;
+	int node = cpu_to_node(cpu);
+	unsigned int qid;
+
+	if (node >= ring->nr_numa_nodes ||
+	    !READ_ONCE(ring->numa_q_map[node].nr_queues))
+		return NULL;
+
+	queue = READ_ONCE(ring->queues[cpu]);
+	if (queue && READ_ONCE(queue->load) == 0)
+		return queue;
+
+	for_each_cpu_wrap(qid, ring->numa_q_map[node].registered_q_mask, cpu) {
+		queue = READ_ONCE(ring->queues[qid]);
+		if (!queue)
+			continue;
+		load = READ_ONCE(queue->load);
+		if (load < best_load) {
+			best = queue;
+			best_load = load;
+		}
+	}
+	return best;
+}
+
 static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
 						       bool background)
 {
@@ -1886,6 +1957,13 @@ static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
 	unsigned int nr_queues;
 	unsigned int cpu = task_cpu(current);
 	struct fuse_ring_queue *queue, *primary_queue = NULL;
+
+	if (READ_ONCE(queue_balance)) {
+		queue = fuse_uring_select_balanced(ring,
+						   cpu % ring->max_nr_queues);
+		if (queue)
+			return queue;
+	}
 
 	/*
 	 *  Background requests result in better performance on a different
@@ -2008,6 +2086,7 @@ void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 	set_bit(FR_URING, &req->flags);
 	req->ring_queue = queue;
 	queue->nr_reqs++;
+	fuse_uring_charge(queue, req);
 
 	if (fuse_uring_req_fg_noncritical(req)) {
 		list_add_tail(&req->list, &queue->fuse_req_fg_queue);
@@ -2072,6 +2151,7 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 	else
 		list_add_tail(&req->list, &queue->fuse_req_bg_queue);
 	queue->nr_reqs++;
+	fuse_uring_charge(queue, req);
 
 	spin_lock(&fc->bg_lock);
 	fc->num_background++;
@@ -2156,6 +2236,7 @@ bool fuse_uring_remove_pending_req(struct fuse_req *req)
 		/* Update counters after successful removal */
 		spin_lock(&queue->lock);
 		queue->nr_reqs--;
+		fuse_uring_uncharge(queue, req);
 		fuse_uring_end_active(queue, req);
 		spin_unlock(&queue->lock);
 
