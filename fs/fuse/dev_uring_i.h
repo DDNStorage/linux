@@ -139,6 +139,13 @@ struct fuse_ring_queue {
 	/* number of requests queued or in userspace */
 	unsigned int nr_reqs;
 
+	/*
+	 * Bytes of the requests counted in nr_reqs, plus a fixed cost per
+	 * request. Written under the queue lock, read without it to pick a
+	 * queue.
+	 */
+	unsigned long load;
+
 	struct fuse_pqueue fpq;
 
 	unsigned int active_background;
