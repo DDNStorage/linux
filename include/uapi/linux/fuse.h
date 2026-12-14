@@ -240,6 +240,8 @@
  *  - add flags and FUSE_DLM_LOCK_NO_ADMIT to fuse_dlm_lock_in; struct
  *    fuse_quota_lease orders replies by tsd_seq and ug_seq (40 bytes),
  *    add FUSE_QLEASE_NO_UG (fuse-private)
+ *  - add FUSE_APPEND_LOCK INIT flag, FUSE_DLM_LOCK_APPEND and
+ *    fuse_dlm_lock_out.size (fuse-private)
  */
 
 #ifndef _LINUX_FUSE_H
@@ -473,6 +475,9 @@ struct fuse_file_lock {
  * FUSE_QUOTA_ENABLED: offered with FUSE_QUOTA_LEASE; in the reply, only
  *			together with it, quota is enabled at INIT. Without
  *			it the session is QUOTA OFF for its whole life.
+ * FUSE_APPEND_LOCK: O_APPEND writes go through the writeback cache with
+ *		      FUSE_DLM_LOCK_APPEND grants, and every DLM lock reply
+ *		      carries the file size
  */
 #define FUSE_ASYNC_READ		(1 << 0)
 #define FUSE_POSIX_LOCKS	(1 << 1)
@@ -522,6 +527,7 @@ struct fuse_file_lock {
 #define FUSE_REQUEST_TIMEOUT	(1ULL << 42)
 
 #define FUSE_ALIGN_PG_ORDER	(1ULL << 50)
+#define FUSE_APPEND_LOCK	(1ULL << 54)
 #define FUSE_QUOTA_ENABLED	(1ULL << 55)
 #define FUSE_QUOTA_LEASE	(1ULL << 56)
 /* FUSE_DATASET_DEV: report a separate st_dev per dataset slot */
@@ -1376,17 +1382,28 @@ struct fuse_dlm_lock_in {
  */
 #define FUSE_DLM_LOCK_NO_ADMIT	(1 << 0)
 
+/*
+ * A write lock request for an append, on a FUSE_APPEND_LOCK connection: the
+ * server resolves the end of file under the sattr PW lock, ignores @start,
+ * grants from the 64 KiB block holding the end of file to @end and returns
+ * the size in fuse_dlm_lock_out.size.
+ */
+#define FUSE_DLM_LOCK_APPEND	(1 << 1)
+
 
 /**
  * struct fuse_dlm_lock_out - Lock response
- * @locksize: how many bytes where locked by the call
- * (most of the time we want to lock more than is requested
- * to reduce number of calls)
+ * @start: start of the granted range, at or below the requested start
+ * @end: end of the granted range, at or above the requested end
+ * @size: on a FUSE_APPEND_LOCK connection, the file size: the exact end of
+ *	  file for FUSE_DLM_LOCK_APPEND, the size the server holds after the
+ *	  byte-range lock for any other read or write lock. Zero on other
+ *	  connections.
  */
 struct fuse_dlm_lock_out {
 	uint64_t start;
 	uint64_t end;
-	uint64_t reserved;
+	uint64_t size;
 };
 
 /*
