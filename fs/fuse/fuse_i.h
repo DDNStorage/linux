@@ -1086,6 +1086,12 @@ struct fuse_conn {
 	/** Quota admission leases negotiated (FUSE_QUOTA_LEASE) */
 	unsigned int quota_lease:1;
 
+	/**
+	 * O_APPEND writes take append grants, whose replies carry the end
+	 * of file (FUSE_APPEND_LOCK)
+	 */
+	unsigned int append_lock:1;
+
 	/*
 	 * The following bitfields are only for optimization purposes
 	 * and hence races in setting them will not cause malfunction
