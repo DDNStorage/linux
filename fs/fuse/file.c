@@ -2293,6 +2293,8 @@ static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii,
 	unsigned int head = 0, nr = 0, max_inflight = FUSE_WRITE_PAGES_INFLIGHT;
 	loff_t send_pos = iocb->ki_pos;
 	loff_t pos = iocb->ki_pos;
+	struct fuse_range_lock rlock;
+	bool fenced = false;
 	bool killed = false;
 	int err = 0;
 	ssize_t res = 0;
@@ -2307,6 +2309,33 @@ static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii,
 	 */
 	if (fc->writeback_cache && !(write_flags & FUSE_WRITE_CACHE))
 		max_inflight = 1;
+
+	/*
+	 * Without the writeback cache, fuse_fill_write_pages() unlocks each
+	 * uptodate folio once its data is in, while the WRITE is in flight.
+	 * A page cache drop then would let a fault or read fill the index
+	 * again from the server before it has applied the WRITE, and a store
+	 * through a mapping write that stale page back whole, over this write.
+	 * Hold the range lock LOCKED until the last WRITE is answered:
+	 * fuse_reverse_inval_inode() waits for it, and an attribute reply
+	 * leaves its drop to fuse_wt_inval_pending() below.  The drop runs on
+	 * a redfsd invalidation thread, which never blocks a WRITE without the
+	 * writeback cache, as those invalidations do not block.
+	 *
+	 * fenced records that the lock was taken, for the release below: by
+	 * then the iterator is used up, and wt_inval_fence may have changed.
+	 */
+	if (fuse_wt_fenced(inode) && iov_iter_count(ii)) {
+		if (fuse_range_lock_acquire_init(fi, &rlock, pos,
+						 pos + iov_iter_count(ii) - 1,
+						 FUSE_RANGE_LOCK_WRITE))
+			return -EINTR;
+		fenced = true;
+		if (fuse_range_lock_mark_locked(fi, &rlock)) {
+			fuse_range_lock_release(fi, &rlock);
+			return -EINTR;
+		}
+	}
 
 	if (inode->i_size < pos + iov_iter_count(ii))
 		set_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
@@ -2400,6 +2429,10 @@ static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii,
 
 	fuse_write_update_attr(inode, pos, res);
 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+	if (fenced) {
+		fuse_range_lock_release(fi, &rlock);
+		fuse_wt_inval_pending(inode);
+	}
 
 	if (!res)
 		return killed && !err ? -EINTR : err;
