@@ -312,6 +312,75 @@ TRACE_EVENT(fuse_write_size_check,
 		  __entry->applied ? "fetched" : "fetched, size stale")
 );
 
+/*
+ * An append grant reply brought the end of file: i_size moved from old to
+ * pos (equal when the size was not applied).  replace: the mapping had no
+ * dirty or writeback folio, so the size replaced i_size rather than only
+ * raising it.  applied false: size_gen moved since the request was sent, or
+ * a local truncate is in progress, so the size was skipped and the request
+ * is sent again.  See fuse_dlm_grant_size().
+ */
+TRACE_EVENT(fuse_grant_size,
+	TP_PROTO(struct inode *inode, u64 size, loff_t old, loff_t pos,
+		 bool replace),
+
+	TP_ARGS(inode, size, old, pos, replace),
+
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(uint64_t,	size)
+		__field(loff_t,		old)
+		__field(loff_t,		pos)
+		__field(bool,		replace)
+	),
+
+	TP_fast_assign(
+		__entry->connection	=	get_fuse_conn(inode)->dev;
+		__entry->nodeid		=	get_fuse_inode(inode)->nodeid;
+		__entry->size		=	size;
+		__entry->old		=	old;
+		__entry->pos		=	pos;
+		__entry->replace	=	replace;
+	),
+
+	TP_printk("connection %u nodeid %llu size %llu i_size %lld -> %lld%s",
+		  __entry->connection, __entry->nodeid, __entry->size,
+		  __entry->old, __entry->pos,
+		  __entry->replace ? " (replace)" : "")
+);
+
+/*
+ * An append on a FUSE_APPEND_LOCK connection got its position.  A request
+ * sent for it shows as fuse_grant_size before this; none means a held
+ * write grant covered the tail.
+ */
+TRACE_EVENT(fuse_append_grant,
+	TP_PROTO(struct inode *inode, size_t len, loff_t pos, bool latched),
+
+	TP_ARGS(inode, len, pos, latched),
+
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(size_t,		len)
+		__field(loff_t,		pos)
+		__field(bool,		latched)
+	),
+
+	TP_fast_assign(
+		__entry->connection	=	get_fuse_conn(inode)->dev;
+		__entry->nodeid		=	get_fuse_inode(inode)->nodeid;
+		__entry->len		=	len;
+		__entry->pos		=	pos;
+		__entry->latched	=	latched;
+	),
+
+	TP_printk("connection %u nodeid %llu len %zu pos %lld%s",
+		  __entry->connection, __entry->nodeid, __entry->len,
+		  __entry->pos, __entry->latched ? " latched" : "")
+);
+
 TRACE_EVENT(fuse_writeback_range,
 	TP_PROTO(struct inode *inode, u64 pos, unsigned int len,
 		 u64 end_pos, unsigned int send_len),

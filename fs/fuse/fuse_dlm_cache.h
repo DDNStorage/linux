@@ -320,9 +320,15 @@ bool fuse_dlm_write_grant_exists(struct fuse_inode *inode);
  * FUSE_QLEASE_RESTART: it checks the grant and the lease again itself.
  * Grant-ahead, load faults and reads pass false; fuse_write_run_advance()
  * requests no grant at all.
+ *
+ * @flags: 0, or FUSE_DLM_LOCK_APPEND for an append on a FUSE_APPEND_LOCK
+ * connection: the grant asked for runs from the page of i_size to OFF_MAX,
+ * whatever the server grants is taken, and its reply's size sets i_size,
+ * where the append lands. @rlock then covers the whole file, [0, OFF_MAX],
+ * and the caller holds the inode lock exclusive.
  */
 int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		      size_t length, enum fuse_page_lock_mode mode,
-		      struct fuse_range_lock *rlock, bool admit);
+		      struct fuse_range_lock *rlock, bool admit, u32 flags);
 
 #endif /* _FS_FUSE_DLM_CACHE_H */
