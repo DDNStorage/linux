@@ -451,6 +451,12 @@ enum {
 	 * while the mapping is dirty or under writeback.
 	 */
 	FUSE_I_SPLICE_STAGED,
+	/*
+	 * An attribute reply asked for the page cache to be dropped while a
+	 * buffered write without the writeback cache held the IO range lock;
+	 * the drop is left to the holder's release, see fuse_wt_inval_pages().
+	 */
+	FUSE_I_WT_INVAL_PENDING,
 };
 
 struct fuse_conn;
@@ -1652,6 +1658,10 @@ void fuse_init_symlink(struct inode *inode);
 void fuse_change_attributes(struct inode *inode, struct fuse_attr *attr,
 			    struct fuse_statx *sx,
 			    u64 attr_valid, u64 attr_version);
+
+/* Page-cache drops against buffered writes without the writeback cache */
+bool fuse_wt_fenced(struct inode *inode);
+void fuse_wt_inval_pending(struct inode *inode);
 
 void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
 				   struct fuse_statx *sx,
