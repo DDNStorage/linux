@@ -680,6 +680,55 @@ bool fuse_dlm_lock_is_held(struct fuse_inode *fi, loff_t offset,
 	return fuse_dlm_range_is_locked(fi, offset & PAGE_MASK, end, mode);
 }
 
+/*
+ * fuse_dlm_append_size - take the end of file an append grant reply carries
+ *
+ * The server reads the size for an append under its sattr lock in PW mode,
+ * which every other node's sattr lock conflicts with, so the size is the
+ * end of file as the server has it. Where this node's own writes are not
+ * all on the server yet, the end of file is the larger of that and i_size.
+ *
+ * - The mapping has no dirty or writeback folio: everything this node wrote
+ *   is on the server, so the size is the end of file. It replaces i_size,
+ *   also when that lowers it: i_size may be stale after a remote truncate
+ *   that reached this node while it held no grant. The page cache past the
+ *   new size holds bytes from before that truncate and is dropped.
+ * - Otherwise i_size is only raised. A dirty folio means a write grant was
+ *   held since it was dirtied, and a remote truncate would have revoked it
+ *   with a whole-file invalidate that writes back and drops the page cache,
+ *   so i_size is ahead of the server only by this node's own data.
+ *
+ * Called by the requester after the reply, with the inode lock held
+ * exclusive and the grant recorded without a revoke since the request was
+ * sent (fuse_dlm_lock_range_gen()). Another node's truncate or append has
+ * to revoke that grant first. A revoke after the grant was recorded is
+ * found by the caller, which checks the grant again under the coherency
+ * gate and requests a fresh one, whose size replaces this one. Local
+ * writers and truncates need the inode lock.
+ */
+static void fuse_dlm_append_size(struct inode *inode, u64 size)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	bool replace, lowered;
+	loff_t old;
+
+	spin_lock(&fi->lock);
+	old = i_size_read(inode);
+	replace = !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
+		  !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK);
+	if (replace ? (loff_t)size != old : (loff_t)size > old) {
+		i_size_write(inode, size);
+		fi->attr_version = atomic64_inc_return(&fc->attr_version);
+	}
+	lowered = replace && (loff_t)size < old;
+	spin_unlock(&fi->lock);
+
+	if (lowered)
+		truncate_pagecache(inode, size);
+	trace_fuse_grant_size(inode, size, old, i_size_read(inode), replace);
+}
+
 /**
  * fuse_get_dlm_lock - request a dlm lock from the fuse server
  * @file:   the file being accessed
@@ -695,6 +744,12 @@ bool fuse_dlm_lock_is_held(struct fuse_inode *fi, loff_t offset,
  *	lease part. Whatever lease part comes back is still applied, but
  *	its result is ignored (fuse_qlease_apply() returns 0 for a part
  *	without a lease that was not wanted).
+ * @flags:  0, or FUSE_DLM_LOCK_APPEND for an append on a FUSE_APPEND_LOCK
+ *	connection, with @mode FUSE_PAGE_LOCK_WRITE, @admit set and the inode
+ *	lock held exclusive: @offset is ignored, the grant asked for runs from
+ *	the page of i_size to LLONG_MAX (OFF_MAX), whatever the server grants
+ *	is taken, and the size the reply carries sets i_size
+ *	(fuse_dlm_append_size()). The append then lands at i_size.
  *
  * With @admit, a WRITE request on a quota enabled session checks the
  * inode's quota lease at the grant check:
@@ -743,7 +798,7 @@ bool fuse_dlm_lock_is_held(struct fuse_inode *fi, loff_t offset,
  */
 int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		      size_t length, enum fuse_page_lock_mode mode,
-		      bool admit)
+		      bool admit, u32 flags)
 {
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
@@ -766,6 +821,7 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 	uint64_t gen;
 	int tries = FUSE_DLM_RECORD_TRIES;
 	int err;
+	bool append = flags & FUSE_DLM_LOCK_APPEND;
 
 	/* An empty range needs no lock. */
 	if (!length)
@@ -777,6 +833,12 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		bool raced = false;
 		bool held;
 		int state = 0;
+
+		/* an append needs the whole tail from the page of i_size */
+		if (append) {
+			offset = i_size_read(inode) & PAGE_MASK;
+			length = (size_t)(LLONG_MAX - offset) + 1;
+		}
 
 		/* note that this can be run from different processes
 		 * at the same time. It is intentionally not protected
@@ -876,6 +938,11 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 			FUSE_DLM_LOCK_WRITE : FUSE_DLM_LOCK_READ;
 		/* A lease write request that admits nothing: no voucher */
 		inarg.flags = (lease && !admit) ? FUSE_DLM_LOCK_NO_ADMIT : 0;
+		if (append) {
+			/* the server ignores start, grants to OFF_MAX */
+			inarg.end = LLONG_MAX;
+			inarg.flags |= FUSE_DLM_LOCK_APPEND;
+		}
 
 		args.opcode = FUSE_DLM_WB_LOCK;
 		args.nodeid = get_node_id(inode);
@@ -888,12 +955,13 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 						sizeof(outarg.lock);
 		args.out_args[0].value = &outarg;
 		err = fuse_simple_request(fm, &args);
-		if (err == -ENOSYS && fc->quota_lease) {
+		if (err == -ENOSYS && (fc->quota_lease || fc->append_lock)) {
 			/*
 			 * redfsd offered quota leases, so it has a DLM: a
 			 * broken reply. Clearing fc->dlm would turn admission
 			 * off for the session while redfsd keeps charging
-			 * writeback to the system quota.
+			 * writeback to the system quota. An append lock
+			 * connection likewise has a DLM.
 			 */
 			return -EIO;
 		}
@@ -915,8 +983,9 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 
 		fuse_dlm_attr_timeout(fi);
 
-		if (inarg.start < outarg.lock.start ||
-		    inarg.end > outarg.lock.end) {
+		/* An append takes the grant the server chose */
+		if (!append && (inarg.start < outarg.lock.start ||
+				inarg.end > outarg.lock.end)) {
 			/* fuse server is seriously broken */
 			pr_warn("fuse: dlm lock request for %llu:%llu returned %llu:%llu bytes\n",
 				inarg.start, inarg.end, outarg.lock.start,
@@ -946,6 +1015,10 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 			raced = true;
 		else if (err)
 			unrecorded = true;
+
+		/* a raced grant may be dead, and its size with it */
+		if (append && !raced)
+			fuse_dlm_append_size(inode, outarg.lock.size);
 
 		/*
 		 * The lease part is applied after the grant is recorded, so a

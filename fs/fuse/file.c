@@ -10,6 +10,7 @@
 #include "fuse_dlm_cache.h"
 #include "fuse_qlease.h"
 #include "fuse_gds.h"
+#include "fuse_trace.h"
 
 #include <linux/pagemap.h>
 #include <linux/slab.h>
@@ -1420,7 +1421,7 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (fc->writeback_cache && fc->dlm)
 		lock_err = fuse_get_dlm_lock(file, iocb->ki_pos,
 					     iov_iter_count(to),
-					     FUSE_PAGE_LOCK_READ, false);
+					     FUSE_PAGE_LOCK_READ, false, 0);
 
 	/* wb_sem is NULL on non-writeback+dlm mounts (gate inactive). */
 	if (!wb_sem)
@@ -1492,7 +1493,7 @@ retry:
 			percpu_up_read(wb_sem);
 			lock_err = fuse_get_dlm_lock(file, iocb->ki_pos,
 						     iov_iter_count(to),
-						     FUSE_PAGE_LOCK_READ, false);
+						     FUSE_PAGE_LOCK_READ, false, 0);
 			goto retry;
 		}
 
@@ -1534,7 +1535,7 @@ retry:
 			break;
 		if (!lock_err && fc->dlm)
 			lock_err = fuse_get_dlm_lock(file, iocb->ki_pos, remain,
-						     FUSE_PAGE_LOCK_READ, false);
+						     FUSE_PAGE_LOCK_READ, false, 0);
 	}
 
 	return total > 0 ? total : res;
@@ -1869,7 +1870,8 @@ static inline unsigned int fuse_wr_pages(loff_t pos, size_t len,
 		     max_pages);
 }
 
-static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii)
+static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii,
+				  unsigned int write_flags)
 {
 	struct address_space *mapping = iocb->ki_filp->f_mapping;
 	struct inode *inode = mapping->host;
@@ -1886,8 +1888,9 @@ static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii)
 	/*
 	 * Under DLM the server takes the DLM lock for a piece without
 	 * FUSE_WRITE_CACHE, as from a write dropping suid/sgid, and that can
-	 * wait on a revoke.  No piece sent from here carries FUSE_WRITE_CACHE,
-	 * so with the writeback cache a single piece is kept in flight.
+	 * wait on a revoke.  Only an append on the append grant path sends
+	 * its pieces with FUSE_WRITE_CACHE; with the writeback cache a single
+	 * piece is kept in flight either way.
 	 */
 	if (fc->writeback_cache)
 		max_inflight = 1;
@@ -1949,6 +1952,7 @@ static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii)
 			continue;
 		}
 		init_completion(&wr->done);
+		wr->ia.write.in.write_flags |= write_flags;
 
 		nr_pages = fuse_wr_pages(send_pos, iov_iter_count(ii),
 					 fc->max_pages);
@@ -2114,7 +2118,7 @@ static int fuse_cache_wr_dlm_lock(struct file *file, loff_t pos, size_t len,
 				  bool *unrecorded)
 {
 	int err = fuse_get_dlm_lock(file, pos, len, FUSE_PAGE_LOCK_WRITE,
-				    true);
+				    true, 0);
 
 	/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 	WARN_ON_ONCE(err == FUSE_QLEASE_RESTART);
@@ -2176,6 +2180,190 @@ static ssize_t fuse_cache_perform_write(struct kiocb *iocb,
 	return generic_perform_write(iocb, from);
 }
 
+/*
+ * Is @iocb an append that takes its position from the append grant?
+ * Every append on an append lock connection does, since redfsd
+ * clears O_APPEND on the handle and writes where the kernel sends: buffered
+ * ones, those that drop suid/sgid, and O_DIRECT ones alike. An O_DIRECT one
+ * (F_SETFL on a buffered handle) goes through the page cache, written
+ * through, like an append under the latch. Only a handle opened with
+ * FOPEN_DIRECT_IO, which fuse_file_write_iter() sends down the direct path
+ * first, is left for redfsd to place.
+ *
+ * IOCB_APPEND alone decides: it is set from the file's O_APPEND when the
+ * kiocb is set up, as open() or F_SETFL left it, then pwritev2() RWF_APPEND
+ * sets it and RWF_NOAPPEND clears it for that one write.
+ */
+static bool fuse_cache_wr_is_append(struct kiocb *iocb)
+{
+	struct fuse_conn *fc = get_fuse_conn(file_inode(iocb->ki_filp));
+
+	return fc->writeback_cache && fc->dlm && fc->append_lock &&
+	       (iocb->ki_flags & IOCB_APPEND);
+}
+
+/*
+ * fuse_cache_wr_append_kill_privs - drop suid/sgid before an append grant
+ *
+ * With handle_killpriv_v2 fuse_setattr() leaves the kill to the server,
+ * which does it from a WRITE carrying FUSE_WRITE_KILL_SUIDGID. An append on
+ * the grant path sends its WRITEs with FUSE_WRITE_CACHE while it holds the
+ * coherency gate: a server that took the sattr lock to change the mode
+ * would revoke this node's grant, and the NOTIFY_INVAL_INODE doing that
+ * waits on the gate, which waits on the WRITE. So drop the bits here with
+ * an explicit SETATTR of the mode, under the exclusive inode lock and
+ * before the grant, as a chmod would. The WRITEs then find nothing to kill.
+ *
+ * Unlike a buffered write, this runs before generic_write_checks(): the
+ * position those checks need is known only from the grant, which the kill
+ * has to precede. An append they then reject, past RLIMIT_FSIZE or
+ * s_maxbytes, has already dropped the bits.
+ */
+static int fuse_cache_wr_append_kill_privs(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct iattr attr = { .ia_valid = ATTR_MODE | ATTR_FORCE };
+	int kill;
+
+	if (!get_fuse_conn(inode)->handle_killpriv_v2)
+		return 0;
+	kill = setattr_should_drop_suidgid(&nop_mnt_idmap, inode);
+	if (!kill)
+		return 0;
+	attr.ia_mode = inode->i_mode;
+	if (kill & ATTR_KILL_SUID)
+		attr.ia_mode &= ~S_ISUID;
+	if (kill & ATTR_KILL_SGID)
+		attr.ia_mode &= ~S_ISGID;
+	return notify_change(&nop_mnt_idmap, file->f_path.dentry, &attr, NULL);
+}
+
+/*
+ * fuse_cache_wr_append_place - place an append on an append lock connection
+ *
+ * Called with i_rwsem held exclusive and without the coherency gate. Drops
+ * suid/sgid first, before the grant and outside the gate, because that can
+ * wait for the server (see the comment before file_remove_privs() in
+ * fuse_cache_write_iter()). Then takes the grant with FUSE_DLM_LOCK_APPEND
+ * or finds it held, whose reply's size sets i_size (fuse_dlm_append_size()),
+ * enters the gate and checks the grant over the tail from the page of
+ * i_size again: a revoke between the reply and the gate means another
+ * node may have moved the end of file, and the grant is requested again.
+ * Under the gate a revoke waits, the exclusive i_rwsem keeps local writers
+ * and truncates off, and an attribute reply does not touch i_size of a
+ * writeback inode. So i_size holds until the copy is done, and
+ * generic_write_checks() puts ki_pos there for IOCB_APPEND.
+ *
+ * Return: the number of bytes to write, with the gate held; 0 or a
+ * negative error, without it.
+ */
+static ssize_t fuse_cache_wr_append_place(struct kiocb *iocb,
+					   struct iov_iter *from)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	struct percpu_rw_semaphore *wb_sem = fi->wb_inval_rwsem;
+	ssize_t count;
+	loff_t pos;
+	int err;
+
+	lockdep_assert_held_write(&inode->i_rwsem);
+
+	if (!iov_iter_count(from))
+		return 0;
+
+	err = fuse_cache_wr_append_kill_privs(file);
+	if (err)
+		return err;
+	err = file_remove_privs(file);
+	if (err)
+		return err;
+
+	/*
+	 * Fault the source in before the gate. As in generic_perform_write(),
+	 * only a source of which nothing can be faulted in fails; the copy of
+	 * a partly faulted one ends short.
+	 */
+	count = iov_iter_count(from);
+	if (fault_in_iov_iter_readable(from, count) == count)
+		return -EFAULT;
+
+	for (;;) {
+		bool unrecorded;
+
+		/* @offset is ignored: the append asks from the page of i_size */
+		err = fuse_get_dlm_lock(file, 0, count, FUSE_PAGE_LOCK_WRITE,
+					true, FUSE_DLM_LOCK_APPEND);
+		/* admit set: fuse_get_dlm_lock() checks again, never restarts */
+		if (WARN_ON_ONCE(err == FUSE_QLEASE_RESTART))
+			err = -EIO;
+		/* no direct fallback: the server would not place the append */
+		if (err < 0)
+			return err;
+		/* FUSE_DLM_GRANT_UNRECORDED is covered cluster-wide; go on */
+		unrecorded = err > 0;
+
+		if (!wb_sem)
+			break;
+		percpu_down_read(wb_sem);
+		pos = i_size_read(inode) & PAGE_MASK;
+		if (unrecorded ||
+		    fuse_dlm_lock_is_held(fi, pos, (size_t)(LLONG_MAX - pos) + 1,
+					  FUSE_PAGE_LOCK_WRITE))
+			break;
+		percpu_up_read(wb_sem);
+		if (fatal_signal_pending(current))
+			return -EINTR;
+	}
+
+	pos = i_size_read(inode);
+	trace_fuse_append_grant(inode, count, pos, fuse_inode_force_dio(inode));
+
+	/* IOCB_APPEND: ki_pos = i_size, the position just placed */
+	count = generic_write_checks(iocb, from);
+	WARN_ON_ONCE(count > 0 && iocb->ki_pos != pos);
+	if (count <= 0 && wb_sem)
+		percpu_up_read(wb_sem);
+	return count;
+}
+
+/*
+ * Write a placed append through, under the grant and the coherency gate,
+ * which leaves no dirty page. What is cached under the write goes to the
+ * server before it: fuse_fill_write_pages() copies into the pages and marks
+ * them uptodate, but never clears dirty, so a dirty one left here would be
+ * written back on top of the bytes sent below. FUSE_WRITE_CACHE: this node
+ * holds the DLM lock for the range, and a server taking it for the write
+ * would wait for the gate held across the request.
+ */
+static ssize_t fuse_cache_wr_append_through(struct kiocb *iocb,
+					     struct iov_iter *from,
+					     size_t count)
+{
+	struct file *file = iocb->ki_filp;
+	struct address_space *mapping = file->f_mapping;
+	loff_t pos = iocb->ki_pos;
+	ssize_t written;
+	int err;
+
+	if (mapping->nrpages) {
+		err = filemap_write_and_wait_range(mapping, pos,
+						   pos + count - 1);
+		if (err)
+			return err;
+	}
+
+	err = file_update_time(file);
+	if (err)
+		return err;
+
+	written = fuse_perform_write(iocb, from, FUSE_WRITE_CACHE);
+	if (written > 0)
+		fuse_cached_write_update_time(mapping->host);
+	return written;
+}
+
 static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *file = iocb->ki_filp;
@@ -2190,6 +2378,8 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	bool dlm_unrecorded = false;
 	loff_t dlm_pos = 0;
 	size_t dlm_len = 0;
+	bool append_grant = false;
+	bool append_through = false;
 
 	/*
 	 * An O_DIRECT write (e.g. set with F_SETFL) on a cached inode under
@@ -2199,15 +2389,27 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	 * grant, and the NOTIFY_INVAL_INODE that follows waits on the gate
 	 * until the WRITE returns.  Send it as a plain direct write instead,
 	 * which takes neither.
+	 *
+	 * An append on an append lock connection takes the append path
+	 * instead, latched or O_DIRECT: it goes through the page cache and
+	 * is written through with FUSE_WRITE_CACHE, under the grant.
 	 */
-	if (fuse_inode_force_dio(inode) ||
-	    ((iocb->ki_flags & IOCB_DIRECT) && fc->writeback_cache && fc->dlm))
+	append_grant = fuse_cache_wr_is_append(iocb);
+	if (!append_grant &&
+	    (fuse_inode_force_dio(inode) ||
+	     ((iocb->ki_flags & IOCB_DIRECT) && fc->writeback_cache &&
+	      fc->dlm)))
 		return fuse_direct_write_iter(iocb, from);
 
 	if (fc->writeback_cache) {
-		/* Update size (EOF optimization) and mode (SUID clearing) */
+		/*
+		 * Update size (EOF optimization) and mode (SUID clearing).
+		 * An append on the append grant path takes the size from its
+		 * grant.
+		 */
 		err = fuse_update_attributes(mapping->host, file,
-					     STATX_SIZE | STATX_MODE);
+					     append_grant ? STATX_MODE :
+					     (STATX_SIZE | STATX_MODE));
 		if (err)
 			return err;
 
@@ -2222,7 +2424,10 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		if ((fc->handle_killpriv_v2 || fc->dlm) &&
 		    setattr_should_drop_suidgid(&nop_mnt_idmap,
 						file_inode(file))) {
-			goto writethrough;
+			if (!append_grant)
+				goto writethrough;
+			/* placed by the grant, then written through */
+			append_through = true;
 		}
 
 		/*
@@ -2265,7 +2470,8 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 		/* note that this small code dup will save us a lot of headache later
 		 * when appends are done concurrently without using parallel direct writes */
-		if (fc->dlm && (iocb->ki_flags & IOCB_APPEND)) {
+		if (fc->dlm && (iocb->ki_flags & IOCB_APPEND) &&
+		    !append_grant) {
 			/*
 			 * An append write lands at the current EOF no matter
 			 * what ki_pos holds: generic_write_checks() rewrites
@@ -2300,6 +2506,42 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		 * which does not check privileges again, so an S_NOSEC cleared
 		 * meanwhile cannot bring the GETXATTR back.
 		 */
+		if (append_grant) {
+			ssize_t count;
+
+			/* the gate held on a positive count */
+			count = fuse_cache_wr_append_place(iocb, from);
+			if (count <= 0) {
+				err = count;
+				goto wb_out;
+			}
+			wb_guard = !!wb_sem;
+
+			/*
+			 * Written through under the grant, which leaves no
+			 * dirty page. Under the latch, where the direct path
+			 * would split the append into pieces the server
+			 * places one by one. And an append that drops
+			 * suid/sgid, which stays off the writeback path (see
+			 * above): the bits are already gone by then
+			 * (fuse_cache_wr_append_kill_privs()), so the server
+			 * has nothing to kill under our grant. And an
+			 * O_DIRECT append, which the direct path would also
+			 * split: it leaves clean pages behind, as a write
+			 * through does.
+			 */
+			if (append_through || fuse_inode_force_dio(inode) ||
+			    (iocb->ki_flags & IOCB_DIRECT)) {
+				err = fuse_cache_wr_append_through(iocb, from,
+								   count);
+			} else {
+				err = fuse_cache_perform_write(iocb, from);
+				if (err > 0)
+					fuse_cached_write_update_time(inode);
+			}
+			goto wb_out;
+		}
+
 		err = generic_write_checks(iocb, from);
 		if (err <= 0)
 			goto wb_out;
@@ -2397,9 +2639,9 @@ writethrough:
 		if (written < 0 || !iov_iter_count(from))
 			goto out;
 		written = direct_write_fallback(iocb, from, written,
-				fuse_perform_write(iocb, from));
+				fuse_perform_write(iocb, from, 0));
 	} else {
-		written = fuse_perform_write(iocb, from);
+		written = fuse_perform_write(iocb, from, 0);
 	}
 out:
 	inode_unlock(inode);
@@ -2763,8 +3005,10 @@ static ssize_t fuse_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (FUSE_IS_DAX(inode))
 		res = fuse_dax_write_iter(iocb, from);
-	else if (!(ff->open_flags & FOPEN_DIRECT_IO) &&
-		 !fuse_inode_force_dio(inode))
+	else if (ff->open_flags & FOPEN_DIRECT_IO)
+		res = fuse_direct_write_iter(iocb, from);
+	/* a latched append keeps its append path */
+	else if (!fuse_inode_force_dio(inode) || fuse_cache_wr_is_append(iocb))
 		res = fuse_cache_write_iter(iocb, from);
 	else
 		res = fuse_direct_write_iter(iocb, from);
@@ -3389,6 +3633,9 @@ static int fuse_get_page_mkwrite_lock(struct file *file, loff_t offset, size_t l
 	args.out_args[0].size = sizeof(outarg);
 	args.out_args[0].value = &outarg;
 	err = fuse_simple_request(fm, &args);
+	/* As in fuse_get_dlm_lock(): such a connection has a DLM */
+	if (err == -ENOSYS && fc->append_lock)
+		err = -EIO;
 	if (err == -ENOSYS) {
 		fc->dlm = 0;
 		err = 0;
@@ -3912,7 +4159,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			 * takes.
 			 */
 			err = fuse_get_dlm_lock(file, bpos, blen, mode,
-						qlease);
+						qlease, 0);
 			if (qlease && err != -EINTR && err != -ERESTARTSYS) {
 				if (err >= 0 || err == -ENOSYS) {
 					fuse_qlease_mark_clear(fi);
@@ -3983,7 +4230,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 		 */
 		for (tries = 0; ; tries++) {
 			err = fuse_get_dlm_lock(file, bpos, blen, mode,
-						qlease);
+						qlease, 0);
 			if (err < 0 && err != -ENOSYS)
 				return vmf_error(err);
 			/*

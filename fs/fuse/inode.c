@@ -2038,6 +2038,8 @@ static void process_init_reply(struct fuse_mount *fm, struct fuse_args *args,
 			}
 			if (flags & FUSE_GDS_SUPPORT)
 				fc->gds_support = 1;
+			if ((flags & FUSE_APPEND_LOCK) && fc->writeback_cache)
+				fc->append_lock = 1;
 		} else {
 			ra_pages = fc->max_read / PAGE_SIZE;
 			fc->no_lock = 1;
@@ -2090,7 +2092,7 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
 		FUSE_NO_EXPORT_SUPPORT | FUSE_INVAL_INODE_ENTRY |
 		FUSE_EXPIRE_INODE_ENTRY | FUSE_DATASET_DEV | FUSE_URING_REDUCED_Q |
 		FUSE_SETATTR_WRITEBACK | FUSE_QUOTA_LEASE |
-		FUSE_QUOTA_ENABLED | FUSE_GDS_SUPPORT;
+		FUSE_QUOTA_ENABLED | FUSE_GDS_SUPPORT | FUSE_APPEND_LOCK;
 #ifdef CONFIG_FUSE_DAX
 	if (fm->fc->dax)
 		flags |= FUSE_MAP_ALIGNMENT;
