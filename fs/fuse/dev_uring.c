@@ -1119,6 +1119,16 @@ static int fuse_uring_commit_fetch(struct io_uring_cmd *cmd, int issue_flags,
 		return err;
 
 	spin_lock(&queue->lock);
+	/*
+	 * Checked again under the lock: the abort stops the queue under it,
+	 * in fuse_uring_set_stopped(), before it tears down the entries, and
+	 * the teardown ends the request of an entry in userspace itself.
+	 */
+	if (queue->stopped) {
+		spin_unlock(&queue->lock);
+		return -ENOTCONN;
+	}
+
 	/* Find a request based on the unique ID of the fuse request
 	 * This should get revised, as it needs a hash calculation and list
 	 * search. And full struct fuse_pqueue is needed (memory overhead).
@@ -1140,6 +1150,8 @@ static int fuse_uring_commit_fetch(struct io_uring_cmd *cmd, int issue_flags,
 	if (err != 0) {
 		pr_info_ratelimited("qid=%d commit_id %llu state %d",
 				    queue->qid, commit_id, ent->state);
+		/* ended below, so a teardown of the entry must not end it too */
+		ent->fuse_req = NULL;
 		spin_unlock(&queue->lock);
 		req->out.h.error = err;
 		clear_bit(FR_SENT, &req->flags);
