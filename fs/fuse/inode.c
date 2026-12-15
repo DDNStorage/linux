@@ -1043,7 +1043,10 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 		 *    side waits for gate readers to drain, and a cache-miss read
 		 *    holds the read side across its FUSE_READ round-trip.  redfs'
 		 *    dlm server provides that contract; a server that cannot must
-		 *    not enable writeback+dlm.
+		 *    not enable writeback+dlm.  That alone is not enough: no
+		 *    request sent under the read side may need a DLM lock whose
+		 *    holder can wait for this node's revoke, which is why
+		 *    fuse_cache_write_iter() drops privileges before the gate.
 		 *
 		 * 2. Latch.  Keep a moving average (fuse_notify_inval_hot(), under
 		 *    fi->lock, updated for every data invalidation) of how fast
