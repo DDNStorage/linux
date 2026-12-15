@@ -471,16 +471,21 @@ static void fuse_uring_abort_end_queue_requests(struct fuse_ring_queue *queue)
 	fuse_dev_end_requests(&req_list);
 }
 
+static void fuse_uring_dispatch_pending(struct fuse_ring_queue *queue);
+
 /*
  * Move the background requests of each ring queue to its request queues.
  * The queues are not stopped, so redfsd can still commit the replies.
- * fuse_flush_requests() waits for these replies on unmount.
+ * fuse_flush_requests() waits for these replies on unmount, so the requests
+ * the flush admits are handed to the idle entries. A stopped queue is about
+ * to end them, so they are left where they are.
  */
 void fuse_uring_flush_bg(struct fuse_conn *fc)
 {
 	int qid;
 	struct fuse_ring_queue *queue;
 	struct fuse_ring *ring = fc->ring;
+	bool stopped;
 
 	if (!ring)
 		return;
@@ -495,7 +500,11 @@ void fuse_uring_flush_bg(struct fuse_conn *fc)
 		spin_lock(&fc->bg_lock);
 		fuse_uring_flush_queue(queue);
 		spin_unlock(&fc->bg_lock);
+		stopped = queue->stopped;
 		spin_unlock(&queue->lock);
+
+		if (!stopped)
+			fuse_uring_dispatch_pending(queue);
 	}
 }
 
