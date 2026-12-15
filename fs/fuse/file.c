@@ -3924,6 +3924,26 @@ static ssize_t fuse_direct_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	res = generic_write_checks(iocb, from);
 
 	/*
+	 * An append on a FOPEN_DIRECT_IO handle is placed by the server, at
+	 * its own end of file.  On an append lock connection this node can
+	 * hold dirty appends that the kernel placed through an append grant
+	 * on another fd, above the server's end of file.  The range written
+	 * back below starts at the local i_size, past them, and the server
+	 * reads its end of file before its byte-range lock revokes the grant
+	 * and writes them back, so it would place this write over them.
+	 * Write back the whole file first: the exclusive inode lock, which an
+	 * append always takes, keeps new appends out until the write is sent.
+	 */
+	if (res > 0 && (iocb->ki_flags & IOCB_APPEND) &&
+	    (ff->open_flags & FOPEN_DIRECT_IO) && ff->fm->fc->append_lock &&
+	    mapping->nrpages) {
+		int err = filemap_write_and_wait(mapping);
+
+		if (err)
+			res = err;
+	}
+
+	/*
 	 * O_DIRECT on a cached open: write back dirty folios in the range
 	 * under the inode lock, as generic_file_direct_write() does, so the
 	 * invalidation after the write does not launder stale data over it.
