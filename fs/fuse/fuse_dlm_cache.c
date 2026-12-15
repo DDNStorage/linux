@@ -747,8 +747,8 @@ static void fuse_dlm_append_size(struct inode *inode, u64 size)
  * @flags:  0, or FUSE_DLM_LOCK_APPEND for an append on a FUSE_APPEND_LOCK
  *	connection, with @mode FUSE_PAGE_LOCK_WRITE, @admit set and the inode
  *	lock held exclusive: @offset is ignored, the grant asked for runs from
- *	the page of i_size to LLONG_MAX (OFF_MAX), whatever the server grants
- *	is taken, and the size the reply carries sets i_size
+ *	the page of i_size to LLONG_MAX (OFF_MAX), the server must grant
+ *	[0, OFF_MAX], and the size the reply carries sets i_size
  *	(fuse_dlm_append_size()). The append then lands at i_size.
  *
  * With @admit, a WRITE request on a quota enabled session checks the
@@ -986,8 +986,11 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		/*
 		 * A grant must cover what was asked. The server places an
 		 * append itself and grants it the whole file, [0, OFF_MAX],
-		 * which also covers the folio holding the end of file
-		 * whatever its size. Check that before the reply's size is
+		 * the range of the range lock the append holds. A grant from
+		 * the server's end of file need not cover the request, which
+		 * starts at the page of the local i_size: once another node
+		 * has appended, that page lies below the server's end of
+		 * file. Check that before the reply's size is
 		 * applied, so a broken reply neither moves i_size nor lets
 		 * the copy run outside the grant.
 		 */
