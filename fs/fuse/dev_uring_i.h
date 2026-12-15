@@ -166,6 +166,7 @@ bool fuse_uring_enabled(void);
 void fuse_uring_destruct(struct fuse_conn *fc);
 void fuse_uring_stop_queues(struct fuse_ring *ring);
 void fuse_uring_flush_bg(struct fuse_conn *fc);
+void fuse_uring_set_stopped(struct fuse_conn *fc);
 int fuse_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags);
 void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req);
 bool fuse_uring_queue_bq_req(struct fuse_req *req);
@@ -178,6 +179,7 @@ static inline void fuse_uring_abort(struct fuse_conn *fc)
 	if (ring == NULL)
 		return;
 
+	fuse_uring_set_stopped(fc);
 	fuse_uring_flush_bg(fc);
 	fuse_uring_stop_queues(ring);
 }
