@@ -1060,9 +1060,18 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 
 		fuse_dlm_attr_timeout(fi);
 
-		/* An append takes the grant the server chose */
-		if (!append && (inarg.start < outarg.lock.start ||
-				inarg.end > outarg.lock.end)) {
+		/*
+		 * A grant must cover what was asked. The server places an
+		 * append itself and grants it the whole file, [0, OFF_MAX],
+		 * which also covers the folio holding the end of file
+		 * whatever its size. Check that before the reply's size is
+		 * applied, so a broken reply neither moves i_size nor lets
+		 * the copy run outside the grant.
+		 */
+		if (append ? (outarg.lock.start != 0 ||
+			      outarg.lock.end < LLONG_MAX) :
+			     (inarg.start < outarg.lock.start ||
+			      inarg.end > outarg.lock.end)) {
 			/* fuse server is seriously broken */
 			pr_warn("fuse: dlm lock request for %llu:%llu returned %llu:%llu bytes\n",
 				inarg.start, inarg.end, outarg.lock.start,
