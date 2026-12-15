@@ -143,6 +143,11 @@ static void fuse_uring_abort_end_queue_requests(struct fuse_ring_queue *queue)
 	fuse_dev_end_requests(&req_list);
 }
 
+/*
+ * Move the background requests of each ring queue to its request queues.
+ * The queues are not stopped, so redfsd can still commit the replies.
+ * fuse_flush_requests() waits for these replies on unmount.
+ */
 void fuse_uring_flush_bg(struct fuse_conn *fc)
 {
 	int qid;
@@ -160,9 +165,32 @@ void fuse_uring_flush_bg(struct fuse_conn *fc)
 		WARN_ON_ONCE(ring->fc->max_background != UINT_MAX);
 		spin_lock(&queue->lock);
 		spin_lock(&fc->bg_lock);
-		queue->stopped = true;
 		fuse_uring_flush_queue_bg(queue);
 		spin_unlock(&fc->bg_lock);
+		spin_unlock(&queue->lock);
+	}
+}
+
+/*
+ * Stop each ring queue. A stopped queue accepts no new request and rejects
+ * every commit. The abort calls this before fuse_uring_flush_bg().
+ */
+void fuse_uring_set_stopped(struct fuse_conn *fc)
+{
+	int qid;
+	struct fuse_ring_queue *queue;
+	struct fuse_ring *ring = fc->ring;
+
+	if (!ring)
+		return;
+
+	for (qid = 0; qid < ring->max_nr_queues; qid++) {
+		queue = READ_ONCE(ring->queues[qid]);
+		if (!queue)
+			continue;
+
+		spin_lock(&queue->lock);
+		queue->stopped = true;
 		spin_unlock(&queue->lock);
 	}
 }
