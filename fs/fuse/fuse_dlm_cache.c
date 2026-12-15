@@ -747,8 +747,8 @@ static void fuse_dlm_append_size(struct inode *inode, u64 size)
  * @flags:  0, or FUSE_DLM_LOCK_APPEND for an append on a FUSE_APPEND_LOCK
  *	connection, with @mode FUSE_PAGE_LOCK_WRITE, @admit set and the inode
  *	lock held exclusive: @offset is ignored, the grant asked for runs from
- *	the page of i_size to LLONG_MAX (OFF_MAX), the server must grant
- *	[0, OFF_MAX], and the size the reply carries sets i_size
+ *	the page of i_size to LLONG_MAX (OFF_MAX), the grant must reach from
+ *	the page of the reply's size to OFF_MAX, and that size sets i_size
  *	(fuse_dlm_append_size()). The append then lands at i_size.
  *
  * With @admit, a WRITE request on a quota enabled session checks the
@@ -984,17 +984,19 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		fuse_dlm_attr_timeout(fi);
 
 		/*
-		 * A grant must cover what was asked. The server places an
-		 * append itself and grants it the whole file, [0, OFF_MAX],
-		 * the range of the range lock the append holds. A grant from
-		 * the server's end of file need not cover the request, which
-		 * starts at the page of the local i_size: once another node
-		 * has appended, that page lies below the server's end of
-		 * file. Check that before the reply's size is
+		 * A grant must cover what is written. The server places an
+		 * append itself and returns the end of file as the size, so
+		 * the append lands at or above that size: at it with a clean
+		 * mapping, at max(i_size, size) otherwise. Its grant must
+		 * reach from the page holding the size to OFF_MAX. It need not
+		 * cover the request, which starts at the page of the local
+		 * i_size and lies below the server's end of file once another
+		 * node has appended. Check that before the reply's size is
 		 * applied, so a broken reply neither moves i_size nor lets
 		 * the copy run outside the grant.
 		 */
-		if (append ? (outarg.lock.start != 0 ||
+		if (append ? (outarg.lock.start >
+				      (outarg.lock.size & PAGE_MASK) ||
 			      outarg.lock.end < LLONG_MAX) :
 			     (inarg.start < outarg.lock.start ||
 			      inarg.end > outarg.lock.end)) {
