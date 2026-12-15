@@ -482,25 +482,23 @@ TRACE_EVENT(fuse_write_size_check,
 );
 
 /*
- * An append grant reply brought the end of file: i_size moved from old to
- * pos (equal when the size was not applied).  replace: the mapping had no
- * dirty or writeback folio, so the size replaced i_size rather than only
- * raising it.  applied false: size_gen moved since the request was sent, or
- * a local truncate is in progress, so the size was skipped and the request
- * is sent again.  See fuse_dlm_grant_size().
+ * The size an append grant reply carried, applied by fuse_dlm_append_size():
+ * i_size moved from old to new_size (equal when the size changed nothing).
+ * replace: the mapping had no dirty or writeback folio, so the size replaced
+ * i_size, also when that lowered it; otherwise it only raised i_size.
  */
 TRACE_EVENT(fuse_grant_size,
-	TP_PROTO(struct inode *inode, u64 size, loff_t old, loff_t pos,
+	TP_PROTO(struct inode *inode, u64 size, loff_t old, loff_t new_size,
 		 bool replace),
 
-	TP_ARGS(inode, size, old, pos, replace),
+	TP_ARGS(inode, size, old, new_size, replace),
 
 	TP_STRUCT__entry(
 		__field(dev_t,		connection)
 		__field(uint64_t,	nodeid)
 		__field(uint64_t,	size)
 		__field(loff_t,		old)
-		__field(loff_t,		pos)
+		__field(loff_t,		new_size)
 		__field(bool,		replace)
 	),
 
@@ -509,13 +507,13 @@ TRACE_EVENT(fuse_grant_size,
 		__entry->nodeid		=	get_fuse_inode(inode)->nodeid;
 		__entry->size		=	size;
 		__entry->old		=	old;
-		__entry->pos		=	pos;
+		__entry->new_size	=	new_size;
 		__entry->replace	=	replace;
 	),
 
 	TP_printk("connection %u nodeid %llu size %llu i_size %lld -> %lld%s",
 		  __entry->connection, __entry->nodeid, __entry->size,
-		  __entry->old, __entry->pos,
+		  __entry->old, __entry->new_size,
 		  __entry->replace ? " (replace)" : "")
 );
 
