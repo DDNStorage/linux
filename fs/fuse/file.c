@@ -2151,6 +2151,31 @@ static void fuse_cached_write_update_time(struct inode *inode)
 		generic_update_time(inode, S_MTIME | S_CTIME);
 }
 
+/*
+ * __generic_file_write_iter() without its file_remove_privs(): the caller
+ * has already dropped privileges outside the coherency gate, and this runs
+ * inside it.  See fuse_cache_write_iter().
+ */
+static ssize_t fuse_cache_perform_write(struct kiocb *iocb,
+					struct iov_iter *from)
+{
+	ssize_t ret;
+
+	ret = file_update_time(iocb->ki_filp);
+	if (ret)
+		return ret;
+
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		ret = generic_file_direct_write(iocb, from);
+		if (ret < 0 || !iov_iter_count(from))
+			return ret;
+		return direct_write_fallback(iocb, from, ret,
+					     generic_perform_write(iocb, from));
+	}
+
+	return generic_perform_write(iocb, from);
+}
+
 static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *file = iocb->ki_filp;
@@ -2262,6 +2287,27 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		}
 
 		/*
+		 * Check the write and drop privileges before taking the gate.
+		 * file_remove_privs() sends a GETXATTR (security.capability)
+		 * whenever S_NOSEC is clear, and every attribute refresh clears
+		 * it.  Under DLM the server answers only once it can grant PR on
+		 * the attr lock, which may queue behind a remote truncate's PW.
+		 * That truncate waits for this node to give up its page-cache
+		 * grant, and the NOTIFY_INVAL_INODE doing that waits on the
+		 * gate's write side: a GETXATTR inside the gate deadlocks.  The
+		 * inode lock is fine to hold here, the invalidation never takes
+		 * it.  Inside the gate only fuse_cache_perform_write() runs,
+		 * which does not check privileges again, so an S_NOSEC cleared
+		 * meanwhile cannot bring the GETXATTR back.
+		 */
+		err = generic_write_checks(iocb, from);
+		if (err <= 0)
+			goto wb_out;
+		err = file_remove_privs(file);
+		if (err)
+			goto wb_out;
+
+		/*
 		 * Hold the coherency gate (wb_inval_rwsem) for read across the
 		 * page-cache dirtying so a concurrent NOTIFY_INVAL_INODE --
 		 * which takes the write side (blocking, with priority) around
@@ -2303,9 +2349,7 @@ retry:
 			}
 		}
 
-		err = generic_write_checks(iocb, from);
-		if (err > 0)
-			err = __generic_file_write_iter(iocb, from);
+		err = fuse_cache_perform_write(iocb, from);
 		if (err > 0)
 			fuse_cached_write_update_time(inode);
 
