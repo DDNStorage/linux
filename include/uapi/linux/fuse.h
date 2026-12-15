@@ -1385,15 +1385,16 @@ struct fuse_dlm_lock_in {
 /*
  * A write lock request for an append, on a FUSE_APPEND_LOCK connection: the
  * server resolves the end of file under the sattr PW lock, ignores @start,
- * grants the whole file, from 0 to @end, and returns the size in
- * fuse_dlm_lock_out.size.
+ * grants from at or below the page holding the end of file to @end and
+ * returns the size in fuse_dlm_lock_out.size.
  */
 #define FUSE_DLM_LOCK_APPEND	(1 << 1)
 
 
 /**
  * struct fuse_dlm_lock_out - Lock response
- * @start: start of the granted range, at or below the requested start
+ * @start: start of the granted range, at or below the requested start; for
+ *	    FUSE_DLM_LOCK_APPEND at or below the page holding @size instead
  * @end: end of the granted range, at or above the requested end
  * @size: on a FUSE_APPEND_LOCK connection, the file size: the exact end of
  *	  file for FUSE_DLM_LOCK_APPEND, the size the server holds after the
