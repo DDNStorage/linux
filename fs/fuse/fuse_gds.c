@@ -13,7 +13,7 @@
 /* NVIDIA GPU Direct Storage interface and operations */
 
 static atomic_t nvfs_ops_refcnt = ATOMIC_INIT(0);
-static struct nvfs_dma_rw_ops *nvfs_ops = NULL;
+static struct nvfs_dma_rw_ops __rcu *nvfs_ops;
 
 static inline struct nvfs_dma_rw_ops* get_nvfs_dma_ops(void)
 {
