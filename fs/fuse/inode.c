@@ -108,7 +108,7 @@ MODULE_PARM_DESC(max_user_congthresh,
  "Global limit for the maximum congestion threshold an "
  "unprivileged user can set");
 
-#define FUSE_SUPER_MAGIC 0x46444552
+#define REDFS_SUPER_MAGIC 0x46444552
 
 #define FUSE_DEFAULT_BLKSIZE 512
 
@@ -1250,7 +1250,7 @@ static void fuse_send_destroy(struct fuse_mount *fm)
 
 static void convert_fuse_statfs(struct kstatfs *stbuf, struct fuse_kstatfs *attr)
 {
-	stbuf->f_type    = FUSE_SUPER_MAGIC;
+	stbuf->f_type    = REDFS_SUPER_MAGIC;
 	stbuf->f_bsize   = attr->bsize;
 	stbuf->f_frsize  = attr->frsize;
 	stbuf->f_blocks  = attr->blocks;
@@ -1271,7 +1271,7 @@ static int fuse_statfs(struct dentry *dentry, struct kstatfs *buf)
 	int err;
 
 	if (!fuse_allow_current_process(fm->fc)) {
-		buf->f_type = FUSE_SUPER_MAGIC;
+		buf->f_type = REDFS_SUPER_MAGIC;
 		return 0;
 	}
 
@@ -2285,7 +2285,7 @@ static void fuse_fill_attr_from_inode(struct fuse_attr *attr,
 
 static void fuse_sb_defaults(struct super_block *sb)
 {
-	sb->s_magic = FUSE_SUPER_MAGIC;
+	sb->s_magic = REDFS_SUPER_MAGIC;
 	sb->s_op = &fuse_super_operations;
 	sb->s_xattr = fuse_xattr_handlers;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
