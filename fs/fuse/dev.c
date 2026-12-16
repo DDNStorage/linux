@@ -257,11 +257,21 @@ const struct fuse_iqueue_ops fuse_dev_fiq_ops = {
 };
 EXPORT_SYMBOL_GPL(fuse_dev_fiq_ops);
 
-static void fuse_send_one(struct fuse_iqueue *fiq, struct fuse_req *req)
+/*
+ * The new extensions are counted for io_uring too, although they travel in
+ * the ring header there. The libfuse io_uring path never reads in->len.
+ */
+static void fuse_set_in_len(struct fuse_req *req)
 {
 	req->in.h.len = sizeof(struct fuse_in_header) +
 		fuse_len_args(req->args->in_numargs,
-			      (struct fuse_arg *) req->args->in_args);
+			      (struct fuse_arg *) req->args->in_args) +
+		req->in.h.total_new_extlen * 8;
+}
+
+static void fuse_send_one(struct fuse_iqueue *fiq, struct fuse_req *req)
+{
+	fuse_set_in_len(req);
 
 	/* enqueue, as it is send to "fiq->ops queue" */
 	trace_fuse_request_enqueue(req);
@@ -503,7 +513,7 @@ static void fuse_args_to_req(struct fuse_req *req, struct fuse_args *args)
 
 		for (int i = 0; i < args->ext_numargs; i++)
 			elen += args->ext_in_args[i].size / 8;
-		BUG_ON(elen * 8 > FUSE_URING_EXT_IN_SZ);
+		WARN_ON_ONCE(elen * 8 > FUSE_URING_EXT_IN_SZ);
 		req->in.h.total_new_extlen = elen;
 	}
 	if (args->end)
@@ -556,9 +566,7 @@ ssize_t fuse_simple_request(struct fuse_mount *fm, struct fuse_args *args)
 static bool fuse_request_queue_background_uring(struct fuse_conn *fc,
 					       struct fuse_req *req)
 {
-	req->in.h.len = sizeof(struct fuse_in_header) +
-		fuse_len_args(req->args->in_numargs,
-			      (struct fuse_arg *) req->args->in_args);
+	fuse_set_in_len(req);
 
 	return fuse_uring_queue_bq_req(req);
 }
@@ -1289,11 +1297,6 @@ static ssize_t fuse_dev_do_read(struct fuse_dev *fud, struct file *file,
 
 	args = req->args;
 	reqsize = req->in.h.len;
-	/* io_uring carries extensions in its header; here they follow in_args */
-	if (args->has_new_ext) {
-		reqsize += req->in.h.total_new_extlen * 8;
-		req->in.h.len = reqsize;
-	}
 
 	/* If request is too large, reply with an error and restart the read */
 	if (nbytes < reqsize) {
