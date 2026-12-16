@@ -1944,11 +1944,13 @@ static ssize_t fuse_perform_write(struct kiocb *iocb, struct iov_iter *ii,
 	ssize_t res = 0;
 
 	/*
-	 * Under DLM the server takes the DLM lock for a piece without
-	 * FUSE_WRITE_CACHE, as from a write dropping suid/sgid, and that can
-	 * wait on a revoke.  Only an append on the append grant path sends
-	 * its pieces with FUSE_WRITE_CACHE; with the writeback cache a single
-	 * piece is kept in flight either way.
+	 * The pieces are uring_critical, as they hold page cache folios that
+	 * an invalidation may wait for.  Under DLM the server takes the DLM
+	 * lock for a piece without FUSE_WRITE_CACHE, as from a write dropping
+	 * suid/sgid, and that can wait on a revoke.  Only an append on the
+	 * append grant path sends its pieces with FUSE_WRITE_CACHE; with the
+	 * writeback cache a single piece, and so a single critical entry, is
+	 * kept in flight either way.
 	 */
 	if (fc->writeback_cache)
 		max_inflight = 1;
