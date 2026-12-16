@@ -5257,6 +5257,25 @@ static void fuse_fault_window_free(struct fuse_fault_win *win)
 }
 
 /*
+ * How many of the @nr folios read into @win, counted from win->base,
+ * a recorded grant still covers.  The page cache holds nothing that no
+ * grant covers, so only these may be installed.  The READ ran with the
+ * range lock in INIT, where a revoke can complete and drop the grant
+ * the fault asked for; call this with the range lock LOCKED, which
+ * fences further revokes, so the answer holds until the release.
+ */
+static int fuse_fault_covered(struct inode *inode,
+			      const struct fuse_fault_win *win, int nr)
+{
+	u64 pos = (u64)win->base << PAGE_SHIFT;
+	u64 end = fuse_dlm_covered_end(get_fuse_inode(inode), pos,
+				       pos + ((u64)nr << PAGE_SHIFT) - 1,
+				       FUSE_PAGE_LOCK_READ);
+
+	return (end - pos) >> PAGE_SHIFT;
+}
+
+/*
  * Read the window @win that fuse_fault_window() picked for @index into
  * freshly allocated folios that are NOT in the page cache.  Unlike
  * read_cache_folio(), nothing contested is held while the READ waits
@@ -5386,23 +5405,16 @@ static int fuse_fault_read_private_folios(struct file *file,
  * losing the trylock means a read IS in flight, which resolves the
  * index on its own.  Does not consume the caller's reference.
  *
- * No freshness test gates the install, deliberately; the caller only
- * leaves out what fuse_fault_read_private_folios() marked.  The server
- * revokes this client's own grant to serve the private READ (it does
- * not exempt the requester), so the READ's own revoke notification is
- * in flight more or less whenever this is called, and any
- * "nothing invalidated this inode across the READ window" check
- * (grant record, attr_version, a data-inval counter -- all were
- * tried) fails on every pass: the probe destroys what it measures,
- * and the fault livelocks re-reading forever.  Instead the caller
- * keeps the range lock LOCKED from here through filemap_fault(), so
- * the notification (which takes the range lock in LOCKED state to
- * drop pages) cannot remove the folio before the PTE is mapped --
- * exactly the guarantee the pre-patch code got from holding the
- * range lock across the whole fault.  A revoke that lands after the
- * release drops the folio and unmaps the PTE, and the next access
- * refaults and re-reads: coherent at the protocol's
- * notification-latency granularity, same as every other cached page.
+ * The caller installs only folios that a grant still covers once its
+ * range lock is LOCKED again (fuse_fault_covered()), and leaves out
+ * what fuse_fault_read_private_folios() marked.  A revoke that
+ * completed while the READ ran took the grant away, and a folio
+ * installed then would stay cached with no grant: no later revoke
+ * would drop it.  The caller keeps the range lock LOCKED from here
+ * through filemap_fault(), so a revoke (which takes the range lock in
+ * LOCKED state to drop pages) cannot remove the folio before the PTE
+ * is mapped.  A revoke that lands after the release drops the folio
+ * and unmaps the PTE, and the next access refaults and re-reads.
  */
 static void fuse_fault_install_folio(struct inode *inode,
 				     struct folio *folio, pgoff_t index)
@@ -5624,17 +5636,26 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 					}
 				}
 				/*
+				 * No grant, no READ: the page cache holds
+				 * nothing a grant does not cover.  The
+				 * retried fault asks again, after a backoff.
+				 * -ENOSYS turned the DLM off, and the
+				 * retried fault reads without one.
+				 */
+				if (err < 0 && err != -ENOSYS && !marked)
+					backoff = true;
+				/*
 				 * Populate the folios too, or the retried
 				 * fault's fast path would refuse the grant
 				 * it just recorded (missing folio) and come
 				 * straight back here.  Read under INIT,
-				 * install under LOCKED; see the blocking
-				 * path below.  Not for a fault that will
-				 * end in SIGBUS.
+				 * install under LOCKED what a grant still
+				 * covers; see the blocking path below.
 				 */
-				if (!marked &&
+				if (err >= 0 &&
 				    fuse_fault_needs_read(inode,
 							  vmf->pgoff)) {
+					int covered = 0;
 					int nr, i;
 
 					fuse_range_lock_mark_init(fi, &rlock);
@@ -5642,10 +5663,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 						file, inode, vmf->pgoff, &win);
 					fuse_fault_window_done(file, &win, nr);
 					if (nr > 0) {
-						bool locked = !fuse_range_lock_mark_locked(fi, &rlock);
-
+						if (!fuse_range_lock_mark_locked(fi, &rlock))
+							covered = fuse_fault_covered(inode, &win, nr);
 						for (i = 0; i < nr; i++) {
-							if (locked && !test_bit(i, win.skip))
+							if (i < covered && !test_bit(i, win.skip))
 								fuse_fault_install_folio(inode, win.folios[i], win.base + i);
 							folio_put(win.folios[i]);
 						}
@@ -5709,7 +5730,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			return vmf_error(err);
 
 		for (tries = 0; ; tries++) {
-			int nr, i;
+			int covered, nr, i;
 
 			/*
 			 * A store admits here; a load in a WRITE-mode VMA
@@ -5740,7 +5761,8 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			 * A pass loops only when the folio went missing
 			 * again between the previous install and this
 			 * pass's residency check (a revoke landed in the
-			 * gap), or on a bounced READ.  Each successful
+			 * gap), on a bounced READ, or when a revoke during
+			 * the READ took the grant.  Each successful
 			 * install exits the loop under LOCKED, so a storm
 			 * costs refaults, not loop passes; still killable
 			 * in case the server bounces READs indefinitely.
@@ -5779,6 +5801,17 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 					fuse_range_lock_release(fi, &rlock);
 					return vmf_error(err);
 				}
+				/*
+				 * filemap_fault() reads the folio into the
+				 * page cache itself: only under a grant,
+				 * which a revoke during the READ may have
+				 * taken.  Ask for it again then.
+				 */
+				if (!fuse_dlm_lock_is_held(fi, pos, PAGE_SIZE,
+							   FUSE_PAGE_LOCK_READ)) {
+					fuse_range_lock_mark_init(fi, &rlock);
+					continue;
+				}
 				break;
 			}
 
@@ -5789,8 +5822,9 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				fuse_range_lock_release(fi, &rlock);
 				return vmf_error(err);
 			}
+			covered = fuse_fault_covered(inode, &win, nr);
 			for (i = 0; i < nr; i++) {
-				if (!test_bit(i, win.skip))
+				if (i < covered && !test_bit(i, win.skip))
 					fuse_fault_install_folio(inode,
 								 win.folios[i],
 								 win.base + i);
@@ -5802,11 +5836,13 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			 * (present and uptodate), and the range lock --
 			 * spanning the whole batch window -- keeps any
 			 * pending revoke's page drop out until the PTE is
-			 * in place.  If the install lost to -EEXIST on a
-			 * !uptodate foreign folio it could not fill (a
-			 * read in flight holds the folio lock), loop
-			 * instead: mapping it would trigger a
-			 * synchronous READ with the range LOCKED, and
+			 * in place.  Loop instead if the folio was not
+			 * installed: a revoke during the READ took the
+			 * grant (the next pass asks for it again), or the
+			 * install lost to -EEXIST on a !uptodate foreign
+			 * folio it could not fill (a read in flight holds
+			 * the folio lock), where mapping it would trigger
+			 * a synchronous READ with the range LOCKED, and
 			 * the in-flight read resolves the index anyway.
 			 */
 			if (!fuse_fault_needs_read(inode, vmf->pgoff))
