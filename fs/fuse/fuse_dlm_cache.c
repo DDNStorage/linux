@@ -680,6 +680,12 @@ bool fuse_dlm_lock_is_held(struct fuse_inode *fi, loff_t offset,
 	return fuse_dlm_range_is_locked(fi, offset & PAGE_MASK, end, mode);
 }
 
+static bool fuse_mapping_clean(struct address_space *mapping)
+{
+	return !mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) &&
+	       !mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK);
+}
+
 /*
  * fuse_dlm_append_size - take the end of file an append grant reply carries
  *
@@ -688,15 +694,24 @@ bool fuse_dlm_lock_is_held(struct fuse_inode *fi, loff_t offset,
  * end of file as the server has it. Where this node's own writes are not
  * all on the server yet, the end of file is the larger of that and i_size.
  *
- * - The mapping has no dirty or writeback folio: everything this node wrote
- *   is on the server, so the size is the end of file. It replaces i_size,
- *   also when that lowers it: i_size may be stale after a remote truncate
- *   that reached this node while it held no grant. The page cache past the
- *   new size holds bytes from before that truncate and is dropped.
+ * - The mapping had no dirty or writeback folio when the request was sent
+ *   (@sent_clean) and has none now: everything this node wrote was on the
+ *   server before the server read the size, so the size is the end of
+ *   file. It replaces i_size, also when that lowers it: i_size may be stale
+ *   after a remote truncate that reached this node while it held no grant.
+ *   The page cache past the new size holds bytes from before that truncate
+ *   and is dropped.
  * - Otherwise i_size is only raised. A dirty folio means a write grant was
  *   held since it was dirtied, and a remote truncate would have revoked it
  *   with a whole-file invalidate that writes back and drops the page cache,
  *   so i_size is ahead of the server only by this node's own data.
+ *
+ * A clean mapping at the reply alone does not show that: a writepage WRITE
+ * in flight when the request was sent can land on the server after the
+ * server read the size and end before the reply, and replacing i_size then
+ * would place the append over that data. A store fault can still dirty a
+ * page after the request is sent, but a store writes inside the file, so
+ * its writeback does not move the server's size.
  *
  * Called by the requester after the reply, with the inode lock held
  * exclusive and the grant recorded without a revoke since the request was
@@ -706,7 +721,8 @@ bool fuse_dlm_lock_is_held(struct fuse_inode *fi, loff_t offset,
  * gate and requests a fresh one, whose size replaces this one. Local
  * writers and truncates need the inode lock.
  */
-static void fuse_dlm_append_size(struct inode *inode, u64 size)
+static void fuse_dlm_append_size(struct inode *inode, u64 size,
+				 bool sent_clean)
 {
 	struct fuse_inode *fi = get_fuse_inode(inode);
 	struct fuse_conn *fc = get_fuse_conn(inode);
@@ -715,8 +731,7 @@ static void fuse_dlm_append_size(struct inode *inode, u64 size)
 
 	spin_lock(&fi->lock);
 	old = i_size_read(inode);
-	replace = !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
-		  !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK);
+	replace = sent_clean && fuse_mapping_clean(inode->i_mapping);
 	if (replace ? (loff_t)size != old : (loff_t)size > old) {
 		i_size_write(inode, size);
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
@@ -822,6 +837,8 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 	int tries = FUSE_DLM_RECORD_TRIES;
 	int err;
 	bool append = flags & FUSE_DLM_LOCK_APPEND;
+	/* an append's sample of the mapping, see fuse_dlm_append_size() */
+	bool sent_clean = false;
 
 	/* An empty range needs no lock. */
 	if (!length)
@@ -954,6 +971,12 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		args.out_args[0].size = lease ? sizeof(outarg) :
 						sizeof(outarg.lock);
 		args.out_args[0].value = &outarg;
+		/*
+		 * With the inode lock held exclusive, nothing on this node
+		 * dirties a page from here on but a store fault.
+		 */
+		if (append)
+			sent_clean = fuse_mapping_clean(inode->i_mapping);
 		err = fuse_simple_request(fm, &args);
 		if (err == -ENOSYS && (fc->quota_lease || fc->append_lock)) {
 			/*
@@ -1032,7 +1055,8 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 
 		/* a raced grant may be dead, and its size with it */
 		if (append && !raced)
-			fuse_dlm_append_size(inode, outarg.lock.size);
+			fuse_dlm_append_size(inode, outarg.lock.size,
+					     sent_clean);
 
 		/*
 		 * The lease part is applied after the grant is recorded, so a
