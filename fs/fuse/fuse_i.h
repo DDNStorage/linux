@@ -508,6 +508,15 @@ struct fuse_file {
 	loff_t write_run_next;
 
 	/*
+	 * Sequential mmap fault hint, see fuse_fault_window(): where the
+	 * next slow-path fault of a sequential reader lands, and the size
+	 * of the forward window that brought it there (0: none).  Read
+	 * and written without a lock.
+	 */
+	pgoff_t fault_next;
+	unsigned int fault_pages;
+
+	/*
 	 * The last writeback error a write through this file has reported,
 	 * kept apart from f_wb_err so that fsync() still reports it as well.
 	 * Protected by file->f_lock.
@@ -522,6 +531,14 @@ struct fuse_file {
 	 * Not a bit next to flock: the two are set without a common lock.
 	 */
 	bool ofd_lock;
+};
+
+/* Why fuse_fault_window() picked its window, for trace_fuse_fault_window() */
+enum fuse_fault_win_reason {
+	FUSE_FAULT_WIN_CENTRED,
+	FUSE_FAULT_WIN_FORWARD,
+	FUSE_FAULT_WIN_SEQ_ADVICE,
+	FUSE_FAULT_WIN_ALLOC_FALLBACK,
 };
 
 /** One input argument of a request */

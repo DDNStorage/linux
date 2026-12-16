@@ -4953,6 +4953,25 @@ static pgoff_t fuse_fault_batch_base(pgoff_t index)
 }
 
 /*
+ * Largest fault window, in pages.  Bounds the skip bitmap, which lives
+ * on the stack; a window above FUSE_FAULT_BATCH_PAGES gets its folio
+ * and descriptor arrays from fuse_folios_alloc().
+ */
+#define FUSE_FAULT_MAX_PAGES 1024
+
+/* The pages a slow-path fault grants and reads; see fuse_fault_window() */
+struct fuse_fault_win {
+	pgoff_t base;		/* first page */
+	unsigned int nr;	/* pages */
+	unsigned int ramp;	/* forward size to record, 0 for centred */
+	struct folio **folios;
+	struct fuse_folio_desc *descs;
+	struct folio *folios_stack[FUSE_FAULT_BATCH_PAGES];
+	struct fuse_folio_desc descs_stack[FUSE_FAULT_BATCH_PAGES];
+	DECLARE_BITMAP(skip, FUSE_FAULT_MAX_PAGES);
+};
+
+/*
  * Wait for writeback against this page to complete before allowing it
  * to be marked dirty again, and hence written back again, possibly
  * before the previous writepage completed.
@@ -5059,6 +5078,20 @@ static vm_fault_t fuse_page_mkwrite(struct vm_fault *vmf)
 	return VM_FAULT_LOCKED;
 }
 
+/* Is @index resident and uptodate?  Never blocks. */
+static bool fuse_fault_page_cached(struct inode *inode, pgoff_t index)
+{
+	struct folio *folio = filemap_get_folio(inode->i_mapping, index);
+	bool uptodate;
+
+	if (IS_ERR(folio))
+		return false;
+
+	uptodate = folio_test_uptodate(folio);
+	folio_put(folio);
+	return uptodate;
+}
+
 /*
  * Does filemap_fault() need a synchronous READ before it can map
  * @index?  True when the folio is absent or not uptodate and the fault
@@ -5069,24 +5102,163 @@ static vm_fault_t fuse_page_mkwrite(struct vm_fault *vmf)
  */
 static bool fuse_fault_needs_read(struct inode *inode, pgoff_t index)
 {
-	struct folio *folio;
-	bool uptodate;
-
 	if (((loff_t)index << PAGE_SHIFT) >= i_size_read(inode))
 		return false;
 
-	folio = filemap_get_folio(inode->i_mapping, index);
-	if (IS_ERR(folio))
-		return true;
-
-	uptodate = folio_test_uptodate(folio);
-	folio_put(folio);
-	return !uptodate;
+	return !fuse_fault_page_cached(inode, index);
 }
 
 /*
- * Read a batch of pages centred on @index into freshly
- * allocated folios that are NOT in the page cache.  Unlike
+ * First index in [@from, @end) that holds a folio, or @end.  Shadow
+ * entries of evicted folios do not count.  Never blocks.
+ */
+static pgoff_t fuse_fault_next_resident(struct address_space *mapping,
+					pgoff_t from, pgoff_t end)
+{
+	XA_STATE(xas, &mapping->i_pages, from);
+	pgoff_t found = end;
+	void *entry;
+
+	if (from >= end)
+		return end;
+
+	rcu_read_lock();
+	xas_for_each(&xas, entry, end - 1) {
+		if (xas_retry(&xas, entry) || xa_is_value(entry))
+			continue;
+		found = max(xas.xa_index, from);
+		break;
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+/*
+ * Pick the window a slow-path fault on vmf->pgoff grants and reads.
+ *
+ * A load whose previous page is resident and uptodate looks sequential
+ * and gets a forward window [p - 1, p - 1 + W).  It still covers both
+ * neighbours of p, which a spanning access needs (see
+ * FUSE_FAULT_BATCH_PAGES).  W doubles from FUSE_FAULT_BATCH_PAGES while
+ * the faults land where the previous window ended, as readahead grows
+ * its window, up to the readahead size and the request limits;
+ * MADV_SEQUENTIAL starts at that cap.  The window ends at the first
+ * resident folio after p, so resident data is not read again, but never
+ * before p + 2.  The centred window re-read half of every window for a
+ * sequential reader, 64k at a time.
+ *
+ * Every other fault gets the centred window: a store or a load in a
+ * shared-writable mapping (a WRITE grant revokes more of other nodes'
+ * caches the larger it is), MADV_RANDOM, no resident predecessor, or a
+ * fault that needs only a grant, no READ (p resident, or past EOF):
+ * clipped at the resident pages after p, a forward window would shrink
+ * that grant to three pages.
+ *
+ * ff->fault_next and ff->fault_pages are hints, read and written
+ * without a lock: a racing update only picks a worse size, never a
+ * window that breaks the rules above.  Reads the VMA, so call it with
+ * the fault lock held.  With @may_alloc false the window stays within
+ * FUSE_FAULT_BATCH_PAGES and needs no allocation.  Release it with
+ * fuse_fault_window_free().
+ */
+static void fuse_fault_window(struct vm_fault *vmf,
+			      enum fuse_page_lock_mode mode, bool may_alloc,
+			      struct fuse_fault_win *win)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct fuse_file *ff = file->private_data;
+	struct inode *inode = file_inode(file);
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	unsigned long vm_flags = vmf->vma->vm_flags;
+	pgoff_t index = vmf->pgoff;
+	int reason = FUSE_FAULT_WIN_CENTRED;
+	unsigned int cap, pages, ramp;
+	pgoff_t end;
+
+	win->folios = win->folios_stack;
+	win->descs = win->descs_stack;
+
+	if (mode != FUSE_PAGE_LOCK_READ || (vm_flags & VM_RAND_READ) ||
+	    !index || !fuse_fault_needs_read(inode, index) ||
+	    !fuse_fault_page_cached(inode, index - 1))
+		goto centred;
+
+	cap = FUSE_FAULT_BATCH_PAGES;
+	if (may_alloc) {
+		cap = min3(file->f_ra.ra_pages, fc->max_pages,
+			   fc->max_read >> PAGE_SHIFT);
+		cap = clamp_t(unsigned int, cap, FUSE_FAULT_BATCH_PAGES,
+			      FUSE_FAULT_MAX_PAGES);
+	}
+
+	if (vm_flags & VM_SEQ_READ) {
+		pages = cap;
+		reason = FUSE_FAULT_WIN_SEQ_ADVICE;
+	} else {
+		ramp = READ_ONCE(ff->fault_pages);
+		if (ramp && index == READ_ONCE(ff->fault_next))
+			pages = min(2 * ramp, cap);
+		else
+			pages = FUSE_FAULT_BATCH_PAGES;
+		reason = FUSE_FAULT_WIN_FORWARD;
+	}
+
+	win->base = index - 1;
+	end = fuse_fault_next_resident(inode->i_mapping, index + 1,
+				       win->base + pages);
+	win->nr = max_t(pgoff_t, end, index + 2) - win->base;
+	win->ramp = pages;
+
+	if (win->nr > FUSE_FAULT_BATCH_PAGES) {
+		win->folios = fuse_folios_alloc(win->nr, GFP_KERNEL,
+						&win->descs);
+		if (!win->folios) {
+			win->folios = win->folios_stack;
+			win->descs = win->descs_stack;
+			reason = FUSE_FAULT_WIN_ALLOC_FALLBACK;
+			goto centred;
+		}
+	}
+	trace_fuse_fault_window(inode, index, win->base, win->nr, win->ramp,
+				reason);
+	return;
+
+centred:
+	WRITE_ONCE(ff->fault_pages, 0);
+	win->base = fuse_fault_batch_base(index);
+	win->nr = FUSE_FAULT_BATCH_PAGES;
+	win->ramp = 0;
+	trace_fuse_fault_window(inode, index, win->base, win->nr, 0, reason);
+}
+
+/*
+ * After the READ of @win: record where a sequential reader's next miss
+ * lands, base + the pages actually read, and the forward size that got
+ * there.  A failed READ restarts the ramp.
+ */
+static void fuse_fault_window_done(struct file *file,
+				   struct fuse_fault_win *win, int nr)
+{
+	struct fuse_file *ff = file->private_data;
+
+	if (nr <= 0) {
+		WRITE_ONCE(ff->fault_pages, 0);
+		return;
+	}
+	WRITE_ONCE(ff->fault_next, win->base + nr);
+	if (win->ramp)
+		WRITE_ONCE(ff->fault_pages, win->ramp);
+}
+
+static void fuse_fault_window_free(struct fuse_fault_win *win)
+{
+	if (win->folios != win->folios_stack)
+		kfree(win->folios);
+}
+
+/*
+ * Read the window @win that fuse_fault_window() picked for @index into
+ * freshly allocated folios that are NOT in the page cache.  Unlike
  * read_cache_folio(), nothing contested is held while the READ waits
  * on the server: no page-cache folio lock (an invalidation laundering
  * the range would block on it, while the server holds this READ
@@ -5104,29 +5276,28 @@ static bool fuse_fault_needs_read(struct inode *inode, pgoff_t index)
  * A folio dirty or under writeback when the READ is sent holds data
  * the reply may predate.  An invalidation can write it back and drop
  * it while the READ is out, and installing the reply then would
- * revert the written data.  Such indexes are set in @skipp and must
- * not be installed.  A clean folio cannot be redirtied while the
+ * revert the written data.  Such indexes are set in @win->skip and
+ * must not be installed.  A clean folio cannot be redirtied while the
  * caller's range lock is INIT, so the reply is as new as it.
  *
- * On success returns the number of folios in @folios (>= 1, @index
- * always covered) and sets @basep to the first folio's page index;
- * negative error otherwise.
+ * On success returns the number of folios in @win->folios (>= 1,
+ * @index always covered), the first at @win->base; negative error
+ * otherwise.
  */
 static int fuse_fault_read_private_folios(struct file *file,
-					  struct inode *inode,
-					  pgoff_t index, pgoff_t *basep,
-					  struct folio **folios,
-					  unsigned long *skipp)
+					  struct inode *inode, pgoff_t index,
+					  struct fuse_fault_win *win)
 {
 	struct fuse_mount *fm = get_fuse_mount(inode);
-	struct fuse_folio_desc descs[FUSE_FAULT_BATCH_PAGES];
+	struct folio **folios = win->folios;
+	struct fuse_folio_desc *descs = win->descs;
 	struct fuse_io_args ia = {
 		.ap.args.page_zeroing = true,
 		.ap.args.out_pages = true,
 		.ap.descs = descs,
 		.ap.folios = folios,
 	};
-	pgoff_t base = fuse_fault_batch_base(index);
+	pgoff_t base = win->base;
 	loff_t isize = i_size_read(inode);
 	loff_t pos = (loff_t)base << PAGE_SHIFT;
 	pgoff_t last = (isize - 1) >> PAGE_SHIFT;
@@ -5135,7 +5306,7 @@ static int fuse_fault_read_private_folios(struct file *file,
 	ssize_t res;
 
 	/* Caller checked index < i_size; clip the window to EOF. */
-	nr = min_t(pgoff_t, FUSE_FAULT_BATCH_PAGES, last - base + 1);
+	nr = min_t(pgoff_t, win->nr, last - base + 1);
 
 	for (i = 0; i < nr; i++) {
 		folios[i] = filemap_alloc_folio(
@@ -5161,7 +5332,7 @@ static int fuse_fault_read_private_folios(struct file *file,
 		descs[nr - 1].length--;
 	}
 
-	*skipp = 0;
+	bitmap_zero(win->skip, nr);
 	for (i = 0; i < nr; i++) {
 		struct folio *folio = filemap_get_folio(inode->i_mapping,
 							base + i);
@@ -5174,11 +5345,11 @@ static int fuse_fault_read_private_folios(struct file *file,
 		 * test both under the lock.  A busy lock may be that gap.
 		 */
 		if (!folio_trylock(folio)) {
-			__set_bit(i, skipp);
+			__set_bit(i, win->skip);
 		} else {
 			if (folio_test_dirty(folio) ||
 			    folio_test_writeback(folio))
-				__set_bit(i, skipp);
+				__set_bit(i, win->skip);
 			folio_unlock(folio);
 		}
 		folio_put(folio);
@@ -5193,7 +5364,6 @@ static int fuse_fault_read_private_folios(struct file *file,
 		return res;
 	}
 
-	*basep = base;
 	return nr;
 }
 
@@ -5288,11 +5458,12 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 		 * With the grant covering the same window the populate
 		 * read fills, the neighbour's fault passes the fast
 		 * path's is_held() and residency checks and maps with no
-		 * server op at all.
+		 * server op at all.  fuse_fault_window() picks the
+		 * window; it always covers both neighbours.
 		 */
-		loff_t bpos = (loff_t)fuse_fault_batch_base(vmf->pgoff)
-			<< PAGE_SHIFT;
-		size_t blen = (size_t)FUSE_FAULT_BATCH_PAGES << PAGE_SHIFT;
+		struct fuse_fault_win win;
+		loff_t bpos;
+		size_t blen;
 		enum fuse_page_lock_mode mode = FUSE_PAGE_LOCK_READ;
 		enum fuse_range_lock_mode range_mode = FUSE_RANGE_LOCK_READ;
 		vm_fault_t ret;
@@ -5409,6 +5580,11 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			if (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)
 				return VM_FAULT_RETRY;
 
+			/* Reads the VMA: before the fault lock is dropped */
+			fuse_fault_window(vmf, mode, true, &win);
+			bpos = (loff_t)win.base << PAGE_SHIFT;
+			blen = (size_t)win.nr << PAGE_SHIFT;
+
 			file = get_file(file);
 			release_fault_lock(vmf);
 
@@ -5459,27 +5635,25 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				if (!marked &&
 				    fuse_fault_needs_read(inode,
 							  vmf->pgoff)) {
-					struct folio *folios[FUSE_FAULT_BATCH_PAGES];
-					unsigned long skip;
-					pgoff_t fbase;
 					int nr, i;
 
 					fuse_range_lock_mark_init(fi, &rlock);
 					nr = fuse_fault_read_private_folios(
-						file, inode, vmf->pgoff,
-						&fbase, folios, &skip);
+						file, inode, vmf->pgoff, &win);
+					fuse_fault_window_done(file, &win, nr);
 					if (nr > 0) {
 						bool locked = !fuse_range_lock_mark_locked(fi, &rlock);
 
 						for (i = 0; i < nr; i++) {
-							if (locked && !test_bit(i, &skip))
-								fuse_fault_install_folio(inode, folios[i], fbase + i);
-							folio_put(folios[i]);
+							if (locked && !test_bit(i, win.skip))
+								fuse_fault_install_folio(inode, win.folios[i], win.base + i);
+							folio_put(win.folios[i]);
 						}
 					}
 				}
 				fuse_range_lock_release(fi, &rlock);
 			}
+			fuse_fault_window_free(&win);
 			/* range lock released: only the file is held */
 			if (backoff)
 				msleep_interruptible(10);
@@ -5519,7 +5693,15 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 		 * server and starts writeback, under mmap_lock, which
 		 * writeback does not take); any error, -EDQUOT included,
 		 * is SIGBUS.
+		 *
+		 * The window stays within FUSE_FAULT_BATCH_PAGES here, so
+		 * nothing is allocated and no exit below has to free it:
+		 * a fault without retry is not the streaming case.
 		 */
+		fuse_fault_window(vmf, mode, false, &win);
+		bpos = (loff_t)win.base << PAGE_SHIFT;
+		blen = (size_t)win.nr << PAGE_SHIFT;
+
 		err = fuse_range_lock_acquire_init(fi, &rlock, bpos,
 						   bpos + blen - 1,
 						   range_mode);
@@ -5527,9 +5709,6 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			return vmf_error(err);
 
 		for (tries = 0; ; tries++) {
-			struct folio *folios[FUSE_FAULT_BATCH_PAGES];
-			unsigned long skip;
-			pgoff_t fbase;
 			int nr, i;
 
 			/*
@@ -5577,9 +5756,8 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 
 			fuse_range_lock_mark_init(fi, &rlock);
 			nr = fuse_fault_read_private_folios(file, inode,
-							    vmf->pgoff,
-							    &fbase, folios,
-							    &skip);
+							    vmf->pgoff, &win);
+			fuse_fault_window_done(file, &win, nr);
 			if (nr < 0) {
 				/*
 				 * -EDEADLK/-EAGAIN is the server bouncing
@@ -5607,16 +5785,16 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			err = fuse_range_lock_mark_locked(fi, &rlock);
 			if (err) {
 				for (i = 0; i < nr; i++)
-					folio_put(folios[i]);
+					folio_put(win.folios[i]);
 				fuse_range_lock_release(fi, &rlock);
 				return vmf_error(err);
 			}
 			for (i = 0; i < nr; i++) {
-				if (!test_bit(i, &skip))
+				if (!test_bit(i, win.skip))
 					fuse_fault_install_folio(inode,
-								 folios[i],
-								 fbase + i);
-				folio_put(folios[i]);
+								 win.folios[i],
+								 win.base + i);
+				folio_put(win.folios[i]);
 			}
 			/*
 			 * Exit under LOCKED: filemap_fault() below maps
