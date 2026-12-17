@@ -71,52 +71,255 @@ static struct fuse_ring_ent *uring_cmd_to_ring_ent(struct io_uring_cmd *cmd)
 	return pdu->ent;
 }
 
-static void fuse_uring_flush_queue_bg(struct fuse_ring_queue *queue)
+/*
+ * With the writeback cache, some entries of a queue are critical entries, used
+ * only by uring_critical requests. Other requests, foreground and background,
+ * might wait in userspace on DLM revokes, which wait on page invalidation,
+ * which waits on writeback and page reads - if they held all entries, the
+ * critical requests could not be sent and none of them would complete.
+ *
+ * The critical entries are a quarter of the entries, but at least 2.
+ * Non-critical requests share the rest, but always keep at least one entry,
+ * and always leave at least one critical entry when there are 2 or more.
+ */
+#define FUSE_URING_MIN_CRITICAL	2U
+
+static unsigned int fuse_uring_nr_critical(struct fuse_ring_queue *queue)
 {
-	struct fuse_ring *ring = queue->ring;
-	struct fuse_conn *fc = ring->fc;
+	if (queue->nr_ents < 2)
+		return 0;
+
+	return min(max(queue->nr_ents / 4, FUSE_URING_MIN_CRITICAL),
+		   queue->nr_ents - 1);
+}
+
+static unsigned int fuse_uring_max_noncritical(struct fuse_ring_queue *queue)
+{
+	return max(queue->nr_ents - fuse_uring_nr_critical(queue), 1U);
+}
+
+static bool fuse_uring_req_critical(struct fuse_req *req)
+{
+	return req->fm->fc->writeback_cache &&
+	       req->args && req->args->uring_critical;
+}
+
+static bool fuse_uring_req_fg_noncritical(struct fuse_req *req)
+{
+	return req->fm->fc->writeback_cache &&
+	       !test_bit(FR_BACKGROUND, &req->flags) &&
+	       !fuse_uring_req_critical(req);
+}
+
+/* Whether the bg budget has room for one more request. */
+static bool fuse_uring_bg_budget(struct fuse_conn *fc)
+{
+	lockdep_assert_held(&fc->bg_lock);
+
+	return fc->active_background < fc->max_background;
+}
+
+/*
+ * Allow one bg request per queue, ignoring global fc limits.
+ * This prevents a single queue from consuming all resources and
+ * eliminates the need for remote queue wake-ups when global
+ * limits are met but this queue has no more waiting requests.
+ *
+ * Critical bg requests wait on their own list, so they never wait
+ * behind non-critical bg requests, and are admitted first. They are
+ * subject to the bg limits, but one critical bg request per queue is
+ * always allowed. It is not counted in the non-critical limit and can
+ * use the critical entries, so critical bg requests always progress.
+ */
+static void fuse_uring_flush_queue_bg_crit(struct fuse_ring_queue *queue)
+{
+	struct fuse_conn *fc = queue->ring->fc;
 
 	lockdep_assert_held(&queue->lock);
 	lockdep_assert_held(&fc->bg_lock);
 
-	/*
-	 * Allow one bg request per queue, ignoring global fc limits.
-	 * This prevents a single queue from consuming all resources and
-	 * eliminates the need for remote queue wake-ups when global
-	 * limits are met but this queue has no more waiting requests.
-	 */
-	while ((fc->active_background < fc->max_background ||
-		!queue->active_background) &&
-	       (!list_empty(&queue->fuse_req_bg_queue))) {
+	while ((fuse_uring_bg_budget(fc) ||
+		!queue->active_bg_critical) &&
+	       !list_empty(&queue->fuse_req_bg_crit_queue)) {
 		struct fuse_req *req;
 
-		req = list_first_entry(&queue->fuse_req_bg_queue,
+		req = list_first_entry(&queue->fuse_req_bg_crit_queue,
 				       struct fuse_req, list);
 		fc->active_background++;
 		queue->active_background++;
+		set_bit(FR_URING_CRITICAL, &req->flags);
+		queue->active_bg_critical++;
 
 		list_move_tail(&req->list, &queue->fuse_req_queue);
 	}
+}
+
+/*
+ * Whether the first non-critical bg request can be admitted now. With the
+ * writeback cache it also needs a free non-critical slot, which it shares
+ * with foreground requests, see fuse_uring_max_noncritical().
+ */
+static bool fuse_uring_bg_admissible(struct fuse_ring_queue *queue)
+{
+	struct fuse_conn *fc = queue->ring->fc;
+
+	lockdep_assert_held(&queue->lock);
+	lockdep_assert_held(&fc->bg_lock);
+
+	return (fuse_uring_bg_budget(fc) ||
+		!queue->active_background) &&
+	       (!fc->writeback_cache || queue->stopped ||
+		queue->active_noncritical < fuse_uring_max_noncritical(queue)) &&
+	       !list_empty(&queue->fuse_req_bg_queue);
+}
+
+static void fuse_uring_admit_bg(struct fuse_ring_queue *queue)
+{
+	struct fuse_conn *fc = queue->ring->fc;
+	struct fuse_req *req;
+
+	req = list_first_entry(&queue->fuse_req_bg_queue, struct fuse_req,
+			       list);
+	fc->active_background++;
+	queue->active_background++;
+	if (fc->writeback_cache) {
+		set_bit(FR_URING_NONCRIT, &req->flags);
+		queue->active_noncritical++;
+	}
+
+	list_move_tail(&req->list, &queue->fuse_req_queue);
+}
+
+/*
+ * Whether the first waiting foreground request can be admitted now. A stopped
+ * queue keeps the non-critical limit: it dispatches nothing, so admitting more
+ * would not drain them, and abort ends the waiting requests.
+ */
+static bool fuse_uring_fg_admissible(struct fuse_ring_queue *queue)
+{
+	lockdep_assert_held(&queue->lock);
+
+	return queue->active_noncritical < fuse_uring_max_noncritical(queue) &&
+	       !list_empty(&queue->fuse_req_fg_queue);
+}
+
+static void fuse_uring_admit_fg(struct fuse_ring_queue *queue)
+{
+	struct fuse_req *req;
+
+	req = list_first_entry(&queue->fuse_req_fg_queue, struct fuse_req,
+			       list);
+	set_bit(FR_URING_NONCRIT, &req->flags);
+	queue->active_noncritical++;
+
+	list_move_tail(&req->list, &queue->fuse_req_queue);
+}
+
+/*
+ * Admits foreground requests only, without bg_lock. Used when a foreground
+ * request arrives, and when a slot is freed while no bg request waits on the
+ * queue, so there is nothing to contend with.
+ */
+static void fuse_uring_flush_queue_fg(struct fuse_ring_queue *queue)
+{
+	while (fuse_uring_fg_admissible(queue))
+		fuse_uring_admit_fg(queue);
+}
+
+/*
+ * Admits waiting requests of both kinds into the free slots. Used whenever a
+ * bg request arrives, a slot is freed while bg requests wait, slots are added,
+ * or the queue stops.
+ *
+ * Foreground and non-critical bg requests share the non-critical slots. When
+ * both kinds can take a free slot, the slot goes to the kind that did not get
+ * the previous contested slot. While a request of either kind can be admitted,
+ * it is therefore admitted within two non-critical completions on its queue,
+ * however long the other kind keeps its list full. A bg request that the bg
+ * budget holds back cannot take a slot, and does not count as contending.
+ */
+static void fuse_uring_flush_queue(struct fuse_ring_queue *queue)
+{
+	fuse_uring_flush_queue_bg_crit(queue);
+
+	for (;;) {
+		bool fg = fuse_uring_fg_admissible(queue);
+		bool bg = fuse_uring_bg_admissible(queue);
+
+		if (fg && bg) {
+			bg = queue->noncrit_bg_turn;
+			fg = !bg;
+			queue->noncrit_bg_turn = !queue->noncrit_bg_turn;
+		}
+
+		if (fg)
+			fuse_uring_admit_fg(queue);
+		else if (bg)
+			fuse_uring_admit_bg(queue);
+		else
+			break;
+	}
+}
+
+/*
+ * Undo the queue counting of an admitted request, and admit waiting requests
+ * into the freed slots. Requests that were never admitted are not counted.
+ *
+ * Every caller ends the request with fuse_request_end() afterwards, which
+ * gives back the bg budget of a bg request. When bg requests wait on this
+ * queue, the budget is given back here instead, before the freed slot is
+ * handed on: fuse_request_end() may run only after a whole batch of
+ * completions, from task work.
+ */
+static void fuse_uring_end_active(struct fuse_ring_queue *queue,
+				   struct fuse_req *req)
+{
+	struct fuse_conn *fc = queue->ring->fc;
+	bool noncritical, background;
+
+	lockdep_assert_held(&queue->lock);
+
+	noncritical = test_and_clear_bit(FR_URING_NONCRIT, &req->flags);
+	if (noncritical)
+		queue->active_noncritical--;
+
+	background = test_bit(FR_BACKGROUND, &req->flags);
+	if (background) {
+		queue->active_background--;
+		if (test_and_clear_bit(FR_URING_CRITICAL, &req->flags))
+			queue->active_bg_critical--;
+	}
+
+	if (!noncritical && !background)
+		return;
+
+	/* Without waiting bg requests there is no contention, and no bg_lock. */
+	if (list_empty(&queue->fuse_req_bg_queue) &&
+	    list_empty(&queue->fuse_req_bg_crit_queue)) {
+		fuse_uring_flush_queue_fg(queue);
+		return;
+	}
+
+	spin_lock(&fc->bg_lock);
+	if (background) {
+		fc->active_background--;
+		set_bit(FR_URING_BG_RETURNED, &req->flags);
+	}
+	fuse_uring_flush_queue(queue);
+	spin_unlock(&fc->bg_lock);
 }
 
 static void fuse_uring_req_end(struct fuse_ring_ent *ent, struct fuse_req *req,
 			       int error)
 {
 	struct fuse_ring_queue *queue = ent->queue;
-	struct fuse_ring *ring = queue->ring;
-	struct fuse_conn *fc = ring->fc;
 
 	lockdep_assert_not_held(&queue->lock);
 	spin_lock(&queue->lock);
 	ent->fuse_req = NULL;
 	queue->nr_reqs--;
 	list_del_init(&req->list);
-	if (test_bit(FR_BACKGROUND, &req->flags)) {
-		queue->active_background--;
-		spin_lock(&fc->bg_lock);
-		fuse_uring_flush_queue_bg(queue);
-		spin_unlock(&fc->bg_lock);
-	}
+	fuse_uring_end_active(queue, req);
 	spin_unlock(&queue->lock);
 
 	if (error)
@@ -133,9 +336,15 @@ static void fuse_uring_abort_end_queue_requests(struct fuse_ring_queue *queue)
 	LIST_HEAD(req_list);
 
 	spin_lock(&queue->lock);
-	list_for_each_entry(req, &queue->fuse_req_queue, list)
+	list_for_each_entry(req, &queue->fuse_req_queue, list) {
+		clear_bit(FR_PENDING, &req->flags);
+		if (test_and_clear_bit(FR_URING_NONCRIT, &req->flags))
+			queue->active_noncritical--;
+	}
+	list_for_each_entry(req, &queue->fuse_req_fg_queue, list)
 		clear_bit(FR_PENDING, &req->flags);
 	list_splice_init(&queue->fuse_req_queue, &req_list);
+	list_splice_init(&queue->fuse_req_fg_queue, &req_list);
 	queue->nr_reqs = 0;
 	spin_unlock(&queue->lock);
 
@@ -170,7 +379,7 @@ void fuse_uring_flush_bg(struct fuse_conn *fc)
 		WARN_ON_ONCE(ring->fc->max_background != UINT_MAX);
 		spin_lock(&queue->lock);
 		spin_lock(&fc->bg_lock);
-		fuse_uring_flush_queue_bg(queue);
+		fuse_uring_flush_queue(queue);
 		spin_unlock(&fc->bg_lock);
 		stopped = queue->stopped;
 		spin_unlock(&queue->lock);
@@ -421,6 +630,8 @@ static struct fuse_ring_queue *fuse_uring_create_queue(struct fuse_ring *ring,
 	INIT_LIST_HEAD(&queue->ent_in_userspace);
 	INIT_LIST_HEAD(&queue->fuse_req_queue);
 	INIT_LIST_HEAD(&queue->fuse_req_bg_queue);
+	INIT_LIST_HEAD(&queue->fuse_req_bg_crit_queue);
+	INIT_LIST_HEAD(&queue->fuse_req_fg_queue);
 	INIT_LIST_HEAD(&queue->ent_released);
 
 	queue->fpq.processing = pq;
@@ -484,7 +695,10 @@ static void fuse_uring_entry_teardown(struct fuse_ring_ent *ent, int issue_flags
 	if (req) {
 		/* remove entry from queue->fpq->processing */
 		list_del_init(&req->list);
+		if (test_and_clear_bit(FR_URING_NONCRIT, &req->flags))
+			queue->active_noncritical--;
 	}
+	queue->nr_ents--;
 
 	/*
 	 * The entry must not be freed immediately, due to access of direct
@@ -1087,6 +1301,8 @@ out:
 	fuse_uring_req_end(ent, req, err);
 }
 
+static void fuse_uring_dispatch_ent(struct fuse_ring_ent *ent, bool bg);
+
 /*
  * Get the next fuse req and send it
  */
@@ -1096,11 +1312,15 @@ static void fuse_uring_next_fuse_req(struct fuse_ring_ent *ent,
 {
 	int err;
 	struct fuse_req *req;
+	bool more;
 
 retry:
 	spin_lock(&queue->lock);
 	fuse_uring_ent_avail(ent, queue);
 	req = fuse_uring_ent_assign_req(ent);
+	/* the request that ended might have admitted more than this one */
+	more = !list_empty(&queue->fuse_req_queue) &&
+	       !list_empty(&queue->ent_avail_queue);
 	spin_unlock(&queue->lock);
 
 	if (req) {
@@ -1108,6 +1328,9 @@ retry:
 		if (err)
 			goto retry;
 	}
+
+	if (more)
+		fuse_uring_dispatch_pending(queue);
 }
 
 static int fuse_ring_ent_set_commit(struct fuse_ring_ent *ent)
@@ -1154,6 +1377,17 @@ static int fuse_uring_commit_fetch(struct io_uring_cmd *cmd, int issue_flags,
 	if (!READ_ONCE(fc->connected) || READ_ONCE(queue->stopped))
 		return err;
 
+	/*
+	 * With a single entry no entry is critical, so a non-critical request
+	 * blocked in userspace on a DLM revoke can hold the only entry, see
+	 * fuse_uring_nr_critical(). Checked on commit rather than on register,
+	 * as a queue has a single entry while its entries are being registered,
+	 * and libfuse registers all of them before it commits a reply.
+	 */
+	if (fc->writeback_cache && READ_ONCE(queue->nr_ents) < 2)
+		pr_warn_once("fuse-io-uring: qid=%u has a single entry, page I/O might hang behind a request blocked in userspace; use an io-uring queue depth of 2 or more\n",
+			     qid);
+
 	spin_lock(&queue->lock);
 	/*
 	 * Checked again under the lock: the abort stops the queue under it,
@@ -1188,7 +1422,18 @@ static int fuse_uring_commit_fetch(struct io_uring_cmd *cmd, int issue_flags,
 				    queue->qid, commit_id, ent->state);
 		/* ended below, so a teardown of the entry must not end it too */
 		ent->fuse_req = NULL;
+		queue->nr_reqs--;
+		fuse_uring_end_active(queue, req);
+
 		spin_unlock(&queue->lock);
+
+		/*
+		 * The freed non-critical or background slot might have moved
+		 * queued requests to fuse_req_queue. This entry is not usable,
+		 * so hand them to the available entries.
+		 */
+		fuse_uring_dispatch_pending(queue);
+
 		req->out.h.error = err;
 		clear_bit(FR_SENT, &req->flags);
 		fuse_request_end(req);
@@ -1433,6 +1678,11 @@ static int fuse_uring_register(struct io_uring_cmd *cmd,
 
 	spin_lock(&queue->lock);
 	ent->cmd = cmd;
+	queue->nr_ents++;
+	/* the new entry might raise the non-critical limit */
+	spin_lock(&fc->bg_lock);
+	fuse_uring_flush_queue(queue);
+	spin_unlock(&fc->bg_lock);
 	spin_unlock(&queue->lock);
 
 	/* Marks the ring entry as ready */
@@ -1641,8 +1891,14 @@ static void fuse_uring_dispatch_ent(struct fuse_ring_ent *ent, bool bg)
 }
 
 /*
- * Hand each queued request to an available entry. Must be called without
- * the queue lock; the entries are sent in task context.
+ * Hand each request on fuse_req_queue to an available entry. Freeing a slot
+ * or background budget can admit more than one request at once, and every one
+ * of them needs an entry: a request left on fuse_req_queue next to an idle
+ * entry waits for the next event on this queue, which never comes when the
+ * requests in userspace are all blocked on a DLM revoke.
+ *
+ * Must be called without the queue lock. The entries are sent in task context,
+ * as the caller might hold the io_uring submission lock.
  */
 static void fuse_uring_dispatch_pending(struct fuse_ring_queue *queue)
 {
@@ -1674,6 +1930,7 @@ void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 	struct fuse_ring *ring = fc->ring;
 	struct fuse_ring_queue *queue;
 	struct fuse_ring_ent *ent = NULL;
+	struct fuse_req *next;
 	int err;
 
 	err = -EINVAL;
@@ -1688,18 +1945,25 @@ void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 
 	set_bit(FR_URING, &req->flags);
 	req->ring_queue = queue;
-	ent = list_first_entry_or_null(&queue->ent_avail_queue,
-				       struct fuse_ring_ent, list);
 	queue->nr_reqs++;
 
-	if (ent)
-		fuse_uring_add_req_to_ring_ent(ent, req);
-	else
+	if (fuse_uring_req_fg_noncritical(req)) {
+		list_add_tail(&req->list, &queue->fuse_req_fg_queue);
+		fuse_uring_flush_queue_fg(queue);
+	} else {
 		list_add_tail(&req->list, &queue->fuse_req_queue);
+	}
+
+	ent = list_first_entry_or_null(&queue->ent_avail_queue,
+				       struct fuse_ring_ent, list);
+	next = ent ? list_first_entry_or_null(&queue->fuse_req_queue,
+					      struct fuse_req, list) : NULL;
+	if (next)
+		fuse_uring_add_req_to_ring_ent(ent, next);
 
 	spin_unlock(&queue->lock);
 
-	if (ent)
+	if (next)
 		fuse_uring_dispatch_ent(ent, false);
 
 	return;
@@ -1717,7 +1981,6 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 	struct fuse_conn *fc = req->fm->fc;
 	struct fuse_ring *ring = fc->ring;
 	struct fuse_ring_queue *queue;
-	struct fuse_ring_ent *ent = NULL;
 
 	queue = fuse_uring_select_queue(ring, true);
 	if (!queue)
@@ -1731,33 +1994,26 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 
 	set_bit(FR_URING, &req->flags);
 	req->ring_queue = queue;
-	list_add_tail(&req->list, &queue->fuse_req_bg_queue);
+	if (fuse_uring_req_critical(req))
+		list_add_tail(&req->list, &queue->fuse_req_bg_crit_queue);
+	else
+		list_add_tail(&req->list, &queue->fuse_req_bg_queue);
 	queue->nr_reqs++;
 
-	ent = list_first_entry_or_null(&queue->ent_avail_queue,
-				       struct fuse_ring_ent, list);
 	spin_lock(&fc->bg_lock);
 	fc->num_background++;
 	if (fc->num_background == fc->max_background)
 		fc->blocked = 1;
-	fuse_uring_flush_queue_bg(queue);
+	fuse_uring_flush_queue(queue);
 	spin_unlock(&fc->bg_lock);
+	spin_unlock(&queue->lock);
 
 	/*
 	 * Due to bg_queue flush limits there might be other bg requests
-	 * in the queue that need to be handled first. Or no further req
-	 * might be available.
+	 * in the queue that need to be handled first, or this one might have
+	 * to wait. Budget freed on other queues might also admit several.
 	 */
-	req = list_first_entry_or_null(&queue->fuse_req_queue, struct fuse_req,
-				       list);
-	if (ent && req) {
-		fuse_uring_add_req_to_ring_ent(ent, req);
-		spin_unlock(&queue->lock);
-
-		fuse_uring_dispatch_ent(ent, true);
-	} else {
-		spin_unlock(&queue->lock);
-	}
+	fuse_uring_dispatch_pending(queue);
 
 	return true;
 }
@@ -1771,7 +2027,11 @@ bool fuse_uring_remove_pending_req(struct fuse_req *req)
 		/* Update counters after successful removal */
 		spin_lock(&queue->lock);
 		queue->nr_reqs--;
+		fuse_uring_end_active(queue, req);
 		spin_unlock(&queue->lock);
+
+		/* the freed non-critical slot might let queued requests run */
+		fuse_uring_dispatch_pending(queue);
 	}
 
 	return removed;

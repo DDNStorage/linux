@@ -2276,6 +2276,8 @@ int fuse_flush_times(struct inode *inode, struct fuse_file *ff)
 	if (fm->fc->setattr_writeback)
 		inarg.valid |= FATTR_WRITEBACK;
 	fuse_setattr_fill(fm->fc, &args, inode, &inarg, &outarg);
+	/* might be called from writeback, like a background request */
+	args.uring_critical = true;
 
 	return fuse_simple_request(fm, &args);
 }
