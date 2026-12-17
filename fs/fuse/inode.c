@@ -57,6 +57,110 @@ MODULE_PARM_DESC(enable_notify_dio,
 		 "Latch a contended inode to direct IO on an invalidation notify storm");
 
 /*
+ * Without the writeback cache, a buffered write holds the IO range lock
+ * over its range until the server has answered its last WRITE, and a page
+ * cache drop takes the lock first; see fuse_perform_write().  On by
+ * default.  Clearing it at runtime brings back the unfenced drops for a
+ * comparison; a holder still releases what it took.
+ */
+static bool __read_mostly wt_inval_fence = true;
+module_param(wt_inval_fence, bool, 0644);
+MODULE_PARM_DESC(wt_inval_fence,
+		 "Without the writeback cache, keep page cache drops off buffered writes in flight");
+
+/*
+ * Whether page cache drops on @inode take the IO range lock against a
+ * buffered write in flight: a regular file without the writeback cache.
+ * With the writeback cache the range lock is taken for its own reasons.
+ */
+bool fuse_wt_fenced(struct inode *inode)
+{
+	return S_ISREG(inode->i_mode) && !get_fuse_conn(inode)->writeback_cache &&
+	       READ_ONCE(wt_inval_fence);
+}
+
+/*
+ * Truncate the page cache to i_size and drop it, unless a holder of the
+ * range lock is in the way.  A drop left pending while this one held the
+ * lock is done before returning: no writer may be left to call
+ * fuse_wt_inval_pending() for it.
+ *
+ * Under the whole-file lock no buffered write is in flight, and one that
+ * extended the file has its size in i_size by its release, so the truncate
+ * only removes what a smaller reported size left above it.
+ */
+static bool fuse_wt_try_inval(struct inode *inode)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	struct fuse_range_lock rlock;
+	bool dropped = false;
+
+	do {
+		if (!fuse_range_lock_try_acquire_init(fi, &rlock, 0, ~0ULL,
+						      FUSE_RANGE_LOCK_WRITE))
+			break;
+		if (!fuse_range_lock_try_mark_locked(fi, &rlock)) {
+			fuse_range_lock_release(fi, &rlock);
+			break;
+		}
+		clear_bit(FUSE_I_WT_INVAL_PENDING, &fi->state);
+		truncate_pagecache(inode, i_size_read(inode));
+		invalidate_inode_pages2(inode->i_mapping);
+		fuse_range_lock_release(fi, &rlock);
+		dropped = true;
+		/* Pairs with smp_mb__after_atomic() in fuse_wt_inval_pages() */
+		smp_mb();
+	} while (test_bit(FUSE_I_WT_INVAL_PENDING, &fi->state));
+
+	return dropped;
+}
+
+/*
+ * The page cache drop of an attribute reply: a changed mtime, or a changed
+ * size, whose truncate comes with the drop (see fuse_wt_try_inval()).
+ *
+ * Without the writeback cache a buffered write unlocks each uptodate folio
+ * once it has copied its data in, while the WRITE is still in flight.  A
+ * drop or truncate then takes the folio out, or zeroes the part of it past
+ * a smaller size, a fault or read fills the index again from the server
+ * before it has applied the WRITE, and a store through a mapping writes
+ * that stale page back whole, over the write.  The write holds the range
+ * lock until its last WRITE is answered, so a drop takes the lock first.
+ *
+ * An attribute reply must not wait for a write, or stat() would stall for
+ * as long as the write runs: with the lock held, the drop is left to the
+ * holder, which calls fuse_wt_inval_pending() after its release.  The bit
+ * is set before the second try, so a holder that releases in between
+ * either sees it or has left the lock for that try.
+ */
+static void fuse_wt_inval_pages(struct inode *inode)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+
+	if (!fuse_wt_fenced(inode)) {
+		invalidate_inode_pages2(inode->i_mapping);
+		return;
+	}
+	if (fuse_wt_try_inval(inode))
+		return;
+	set_bit(FUSE_I_WT_INVAL_PENDING, &fi->state);
+	/* Bit set before the second try; pairs with smp_mb() after a release */
+	smp_mb__after_atomic();
+	fuse_wt_try_inval(inode);
+}
+
+/* After releasing the range lock: the drop an attribute reply left to us */
+void fuse_wt_inval_pending(struct inode *inode)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+
+	/* The release before the test; pairs with fuse_wt_inval_pages() */
+	smp_mb();
+	if (test_bit(FUSE_I_WT_INVAL_PENDING, &fi->state))
+		fuse_wt_try_inval(inode);
+}
+
+/*
  * Attribute timeout of an inode once a DLM lock was taken on it, in
  * seconds: i_time is bounded to it until the next attribute reply from
  * the server, so a GETATTR goes out at most this long after the lock.
@@ -766,9 +870,16 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 			 * which a remote write into it revokes first, and a
 			 * local write may be landing past the reported size
 			 * right now.  A smaller one runs under the range lock.
+			 *
+			 * Without the writeback cache the truncate goes with
+			 * the drop, behind any buffered write in flight; that
+			 * drops the rest of the page cache too, even with
+			 * explicit_inval_data.
 			 */
-			if ((loff_t)attr->size < oldsize ||
-			    !fc->writeback_cache)
+			if (fuse_wt_fenced(inode))
+				inval = true;
+			else if ((loff_t)attr->size < oldsize ||
+				 !fc->writeback_cache)
 				truncate_pagecache(inode, attr->size);
 			if (!fc->explicit_inval_data)
 				inval = true;
@@ -786,8 +897,8 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 				inval = true;
 		}
 
-		if (inval)
-			invalidate_inode_pages2(inode->i_mapping);
+		if (inval || test_bit(FUSE_I_WT_INVAL_PENDING, &fi->state))
+			fuse_wt_inval_pages(inode);
 	}
 
 	if (IS_ENABLED(CONFIG_FUSE_DAX))
@@ -1173,6 +1284,12 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	if (offset >= 0) {
 		bool range_locked = S_ISREG(inode->i_mode) &&
 				   fc->writeback_cache;
+		/*
+		 * Without the writeback cache the range lock only keeps the
+		 * drop off a buffered write in flight, see
+		 * fuse_wt_inval_pages(); none of the write-back below.
+		 */
+		bool wt_fenced = fuse_wt_fenced(inode);
 		bool staged = fuse_splice_staged_dirty(inode);
 		bool write_back = range_locked || staged;
 		bool whole_file = offset == 0 && len <= 0;
@@ -1239,7 +1356,7 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 		 * latched: a mapping needs the page cache, and
 		 * fuse_wb_mmap() reverts any latch it races with.
 		 */
-		if (range_locked) {
+		if (range_locked || wt_fenced) {
 			lock_start = offset;
 			lock_end = len <= 0 ? ~0ULL : (uint64_t)offset + len - 1;
 
@@ -1347,8 +1464,10 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 			pr_info_ratelimited("FUSE: inode %llu latched to direct IO on invalidation notify storm\n",
 					    nodeid);
 
-		if (range_locked)
+		if (range_locked || wt_fenced)
 			fuse_range_lock_release(fi, &rlock);
+		if (wt_fenced)
+			fuse_wt_inval_pending(inode);
 	}
 	iput(inode);
 	return 0;
