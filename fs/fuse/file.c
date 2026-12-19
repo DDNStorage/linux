@@ -2989,7 +2989,8 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		 * range lock is LOCKED sends such a write back here; see
 		 * fuse_cache_write_iter().
 		 */
-		bool fetch_size = fc->dlm && !(file->f_flags & O_APPEND) &&
+		bool fetch_size = fc->dlm && !fc->append_lock &&
+				  !(file->f_flags & O_APPEND) &&
 				  iocb->ki_pos + (loff_t)iov_iter_count(from) <
 					  i_size_read(inode) &&
 				  size_gen != READ_ONCE(fi->write_size_gen) &&
