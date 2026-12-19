@@ -1763,6 +1763,47 @@ static size_t fuse_read_fault_window(struct kiocb *iocb, size_t count,
 	return min_t(size_t, size - offs, count);
 }
 
+/*
+ * A remote truncate reaches this node as a whole-file invalidate that marks
+ * the size stale and leaves i_size at the old, larger value.  A read inside
+ * that i_size asks nothing (fuse_read_needs_size() is for reads crossing
+ * it) and returns the page cache or zeros past the real end of file.  So
+ * after a whole-file invalidate that was not our own, read the size first,
+ * as a buffered write does (see __fuse_cache_write_iter()).  The size is
+ * read under the server's sattr PR lock, so it is exact, unlike the lower
+ * bound a read grant's reply carries.  Our own CW write grants, if any, are
+ * revoked by it; the count marks that invalidate as ours, and a reply it
+ * overtook is asked for once more.
+ *
+ * The caller has to be outside the IO range lock: applying a smaller size
+ * takes the tail out of the page cache.
+ */
+static int fuse_read_fetch_size(struct inode *inode, struct file *file)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	/* Ordered before the inval_mask test; see fuse_bump_size_gen() */
+	u64 size_gen = smp_load_acquire(&fi->size_gen);
+	bool fetched;
+	int err;
+
+	if (!fuse_size_needs_server(inode) ||
+	    size_gen == READ_ONCE(fi->read_fetch_gen) ||
+	    !(READ_ONCE(fi->inval_mask) & STATX_SIZE))
+		return 0;
+
+	atomic_inc(&fi->write_self_fetch);
+	err = fuse_update_attributes(inode, file, STATX_SIZE);
+	if (!err && (READ_ONCE(fi->inval_mask) & STATX_SIZE))
+		err = fuse_update_attributes(inode, file, STATX_SIZE);
+	spin_lock(&fi->lock);
+	atomic_dec(&fi->write_self_fetch);
+	fetched = !(fi->inval_mask & STATX_SIZE);
+	spin_unlock(&fi->lock);
+	if (!err && fetched)
+		WRITE_ONCE(fi->read_fetch_gen, size_gen);
+	return err;
+}
+
 static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
@@ -1776,6 +1817,13 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 
 	/* A FUSE_READ or DLM read lock request below clears it again */
 	fuse_cached_read_set(file);
+
+	{
+		int err = fuse_read_fetch_size(inode, file);
+
+		if (err)
+			return err;
+	}
 
 	/*
 	 * In auto invalidate mode, always update attributes on read.

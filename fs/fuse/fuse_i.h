@@ -226,6 +226,12 @@ struct fuse_inode {
 	u64 write_size_gen;
 
 	/*
+	 * size_gen as of the last size a buffered read fetched from the
+	 * server.  See fuse_read_fetch_size().
+	 */
+	u64 read_fetch_gen;
+
+	/*
 	 * Requests of this node's own write paths in flight on the inode:
 	 * the size fetch of a buffered write, and the DLM write lock
 	 * requests of a buffered write, of grant-ahead and of a store fault.
