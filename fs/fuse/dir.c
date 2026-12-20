@@ -1775,7 +1775,8 @@ retry:
 		sync = false;
 	else if (sx_mask & inval_mask & ~cache_mask)
 		sync = true;
-	else if (stat && (sx_mask & STATX_SIZE) && fuse_size_needs_server(inode))
+	else if (stat && (sx_mask & STATX_SIZE) && fuse_size_needs_server(inode) &&
+		 !fc->append_lock)
 		/*
 		 * A stat reports the size, and under dlm the cached one is
 		 * only what this node last saw: another node may have written
@@ -1785,6 +1786,11 @@ retry:
 		 * light request stays light.  fuse_update_attributes() callers
 		 * pass no @stat and keep the cache: those that need the size
 		 * fetch it themselves, outside their locks.
+		 *
+		 * Not on an append lock connection: there the size is cached
+		 * only after a reply the server read under sattr PR, which no
+		 * other node's write leaves standing, and a setattr reply, the
+		 * one that is not, keeps it stale (fuse_do_setattr()).
 		 */
 		sync = true;
 	else
@@ -2426,6 +2432,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	int err;
 	bool fault_blocked = false;
 	u64 attr_version;
+	u32 stale;
 
 	if (!fc->default_permissions)
 		attr->ia_valid |= ATTR_FORCE;
@@ -2594,17 +2601,35 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		fuse_zero_eof_gap(inode, outarg.attr.size);
 
 	spin_lock(&fi->lock);
+	stale = 0;
 	if (fi->attr_version > attr_version) {
 		/*
 		 * Apply attributes, for example for fsnotify_change(), but set
-		 * attribute timeout to zero.
+		 * attribute timeout to zero.  An invalidate that overtook the
+		 * reply marked attributes stale after the server read them:
+		 * keep them stale.
 		 */
 		outarg.attr_valid = outarg.attr_valid_nsec = 0;
+		stale = READ_ONCE(fi->inval_mask);
 	}
 
 	fuse_change_attributes_common(inode, &outarg.attr, NULL,
 				      ATTR_TIMEOUT(&outarg),
 				      fuse_get_cache_mask(inode) & STATX_SIZE, 0);
+	/*
+	 * On an append lock connection the server reads every attribute
+	 * reply under the sattr lock in PR, which pins size, blocks and times
+	 * against other nodes' writes, except a setattr reply: a shipped
+	 * setattr reads them under the CW the server ships back (a truncate),
+	 * and a writeback setattr takes them from the server's reply while
+	 * this node holds whatever it holds.  Another node may change them
+	 * under a compatible lock and nothing would tell us, so keep them
+	 * stale: the next stat() asks the server, which takes PR.
+	 */
+	if (fc->append_lock && fuse_size_needs_server(inode))
+		stale |= FUSE_SATTR_STATX_MASK;
+	if (stale)
+		set_mask_bits(&fi->inval_mask, 0, stale);
 	oldsize = inode->i_size;
 	/* see the comment in fuse_change_attributes() */
 	if (!is_wb || is_truncate)

@@ -1811,6 +1811,10 @@ void fuse_truncate_server_times(struct inode *inode, struct file *file);
 int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 				u32 mask);
 
+/* The attributes the server reads under the sattr lock */
+#define FUSE_SATTR_STATX_MASK \
+	(STATX_SIZE | STATX_BLOCKS | STATX_MTIME | STATX_CTIME)
+
 /*
  * Whether the size has to come from the server rather than from the attribute
  * cache.
