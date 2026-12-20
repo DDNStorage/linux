@@ -685,7 +685,7 @@ static bool fuse_mapping_clean(struct address_space *mapping)
 }
 
 /*
- * fuse_dlm_append_size - take the end of file an append grant reply carries
+ * fuse_dlm_grant_size - take the size a write grant reply carries
  *
  * The server reads the size for an append under its sattr lock in PW mode,
  * which every other node's sattr lock conflicts with, so the size is the
@@ -720,9 +720,27 @@ static bool fuse_mapping_clean(struct address_space *mapping)
  * truncate or append, which has to revoke that lock first, waits for the
  * range lock. Local writers and truncates need the inode lock, readers and
  * mmap faults the range lock.
+ *
+ * On an append lock connection redfsd reads the size for every write grant,
+ * ordinary ones included, after the byte-range lock and under its sattr
+ * lock in CW mode; redfs_dlm_reply_size() and the append lock capability
+ * arrived together, so a server that negotiates append_lock always fills it.
+ * A remote truncate takes the sattr lock in EX, so it revokes every write
+ * grant first and the size read for a new grant is after the truncate.
+ * Other nodes holding CW may have extended the file without writing it
+ * back, so for an ordinary write the size is a lower bound, but only this
+ * node's own writes and theirs above it can be past it. It is taken as for
+ * an append, with one more condition, @sent_version: an ordinary write holds
+ * its range lock over the written bytes only and the inode lock shared, so
+ * other local writes may claim an extension, and retract it, while the
+ * request is out. i_size returning to the value sampled would not show that
+ * (ABA), so the size replaces i_size only if fi->size_seq, which every
+ * change of i_size moves, has not moved since the request was sent.
+ * Otherwise it only raises i_size. An append passes NULL: its inode lock is
+ * held exclusive.
  */
-static void fuse_dlm_append_size(struct inode *inode, u64 size,
-				 bool sent_clean)
+static void fuse_dlm_grant_size(struct inode *inode, u64 size,
+				bool sent_clean, const u64 *sent_version)
 {
 	struct fuse_inode *fi = get_fuse_inode(inode);
 	struct fuse_conn *fc = get_fuse_conn(inode);
@@ -731,9 +749,10 @@ static void fuse_dlm_append_size(struct inode *inode, u64 size,
 
 	spin_lock(&fi->lock);
 	old = i_size_read(inode);
-	replace = sent_clean && fuse_mapping_clean(inode->i_mapping);
+	replace = sent_clean && fuse_mapping_clean(inode->i_mapping) &&
+		  (!sent_version || fi->size_seq == *sent_version);
 	if (replace ? (loff_t)size != old : (loff_t)size > old) {
-		i_size_write(inode, size);
+		fuse_i_size_write(inode, size);
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	}
 	lowered = replace && (loff_t)size < old;
@@ -829,7 +848,7 @@ static void fuse_get_dlm_lock_complete(struct fuse_mount *fm,
  *	lock held exclusive: @offset is ignored, the grant asked for runs from
  *	the page of i_size to LLONG_MAX (OFF_MAX), the grant must reach from
  *	the page of the reply's size to OFF_MAX, and that size sets i_size
- *	(fuse_dlm_append_size()). The append then lands at i_size.
+ *	(fuse_dlm_grant_size()). The append then lands at i_size.
  *
  * With @admit, a WRITE request on a quota enabled session checks the
  * inode's quota lease at the grant check, with @rlock LOCKED (D10):
@@ -903,8 +922,11 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 	ktime_t init_at = 0;
 	int err;
 	bool append = flags & FUSE_DLM_LOCK_APPEND;
-	/* an append's sample of the mapping, see fuse_dlm_append_size() */
+	/* samples taken when a write is sent, see fuse_dlm_grant_size() */
 	bool sent_clean = false;
+	u64 sent_version = 0;
+	bool write_size = mode == FUSE_PAGE_LOCK_WRITE && fc->append_lock &&
+			  !(flags & FUSE_DLM_LOCK_APPEND);
 
 	/* An empty range needs no lock. */
 	if (!length)
@@ -1056,12 +1078,19 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		args->out_args[0].value = &outarg;
 		args->complete = fuse_get_dlm_lock_complete;
 		/*
-		 * With @rlock INIT over the whole file and the inode lock held
-		 * exclusive, nothing on this node dirties a folio from here on
-		 * but a store fault already past its range lock check.
+		 * For an append, with @rlock INIT over the whole file and the
+		 * inode lock held exclusive, nothing on this node dirties a
+		 * folio from here on but a store fault already past its range
+		 * lock check.  An ordinary write holds less: its range lock
+		 * covers the written bytes only and the inode lock is shared,
+		 * so other local writes go on; the fi->size_seq sample, with
+		 * the mapping still clean at the reply, is what makes its size
+		 * safe to apply.  See fuse_dlm_grant_size().
 		 */
-		if (append)
+		if (append || write_size) {
+			sent_version = READ_ONCE(fi->size_seq);
 			sent_clean = fuse_mapping_clean(inode->i_mapping);
+		}
 		/*
 		 * A write lock request revokes the sattr lock a size fetch or
 		 * a stat() left us; see fuse_reverse_inval_inode().  Raised
@@ -1126,9 +1155,9 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 			return -EIO;
 		}
 
-		if (append)
-			fuse_dlm_append_size(inode, outarg.lock.size,
-					     sent_clean);
+		if (append || write_size)
+			fuse_dlm_grant_size(inode, outarg.lock.size, sent_clean,
+					    append ? NULL : &sent_version);
 
 		/*
 		 * The server granted the lock; record it so
