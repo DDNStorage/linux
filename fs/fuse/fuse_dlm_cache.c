@@ -1027,7 +1027,15 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 			sent_clean = fuse_mapping_clean(inode->i_mapping);
 			spin_unlock(&fi->lock);
 		}
+		/*
+		 * A write lock request revokes the sattr lock a size fetch or
+		 * a stat() left us; see fuse_reverse_inval_inode().
+		 */
+		if (mode == FUSE_PAGE_LOCK_WRITE)
+			atomic_inc(&fi->write_self_lock);
 		err = fuse_simple_request(fm, &args);
+		if (mode == FUSE_PAGE_LOCK_WRITE)
+			atomic_dec(&fi->write_self_lock);
 		if (err == -ENOSYS && (fc->quota_lease || fc->append_lock)) {
 			/*
 			 * redfsd offered quota leases, so it has a DLM: a

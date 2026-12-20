@@ -169,6 +169,39 @@ struct fuse_inode {
 	 */
 	u64 size_seq;
 
+	/*
+	 * Bumped under fi->lock on a whole-file invalidate, the shape a
+	 * remote truncate takes, other than one this node's own requests
+	 * caused (see fuse_reverse_inval_inode()).  See
+	 * fuse_read_fetch_size().
+	 */
+	u64 size_gen;
+
+	/*
+	 * size_gen as of the last size a buffered read fetched from the
+	 * server.  See fuse_read_fetch_size().
+	 */
+	u64 read_fetch_gen;
+
+	/*
+	 * Requests of this node in flight on the inode: the size fetch of a
+	 * buffered read (fuse_read_fetch_size(), which moves size_gen itself
+	 * when it ends without the size), and the DLM write lock requests of
+	 * a buffered write and of a store fault.
+	 * Each takes the server's sattr lock in a mode that conflicts with
+	 * the one the other left us, so the server revokes our own lock to
+	 * serve it, and the revoke reaches fuse_reverse_inval_inode() as a
+	 * whole-file invalidate: (0, 0) for the fetch and (-1, 0) for the
+	 * write lock.  An invalidate of the shape a request in flight causes
+	 * does not move size_gen.
+	 *
+	 * Raised before the request is queued, so before the server can see
+	 * it and send any invalidate it causes.  Lowered after the reply: the
+	 * server holds the reply back until the invalidate is done.
+	 */
+	atomic_t write_self_fetch;
+	atomic_t write_self_lock;
+
 	union {
 		/* read/write io cache (regular file only) */
 		struct {
@@ -1227,6 +1260,13 @@ static inline void fuse_i_size_write(struct inode *inode, loff_t size)
 
 	WRITE_ONCE(fi->size_seq, fi->size_seq + 1);
 	i_size_write(inode, size);
+}
+
+static inline void fuse_bump_size_gen(struct fuse_inode *fi)
+{
+	lockdep_assert_held(&fi->lock);
+	/* Pairs with smp_load_acquire() in fuse_read_fetch_size(). */
+	smp_store_release(&fi->size_gen, fi->size_gen + 1);
 }
 
 static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)

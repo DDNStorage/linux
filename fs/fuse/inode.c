@@ -1009,6 +1009,44 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	fi = get_fuse_inode(inode);
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
+	/*
+	 * A remote truncate reaches us as a whole-file invalidate; a buffered
+	 * read fetches the size after one (see fuse_read_fetch_size()).
+	 * Mark the size stale before the bump: a read that sees the new
+	 * size_gen must also see STATX_SIZE in inval_mask, or it goes on
+	 * without asking the server.
+	 *
+	 * Our own requests cause whole-file invalidates as well.  The server
+	 * reads the size under its sattr lock in PR mode and backs a write
+	 * grant with the same lock in CW mode.  The two conflict, so a size
+	 * fetch revokes the lock our write grants rest on, and a write lock
+	 * request revokes the one a fetch, or a stat(), left us.  The server
+	 * sends (0, 0) for a sattr lock under which it gave us a range grant
+	 * and (-1, 0) for one under which it gave none.  So the fetch causes
+	 * (0, 0) and the write lock request (-1, 0), and an invalidate of the
+	 * shape a request in flight causes is taken for its own: the size is
+	 * marked stale, size_gen is left alone.
+	 *
+	 * A remote truncate in that shape is taken for the request's own too:
+	 *
+	 * - (0, 0) during a size fetch.  The fetch reads the size after the
+	 *   truncate, or its reply is dropped for the attr_version bump above
+	 *   and it asks again.  A fetch that ends with the size still marked
+	 *   stale moves size_gen itself (see fuse_read_fetch_size()).
+	 *
+	 * - (-1, 0) during a write lock request, so with no range grant under
+	 *   our sattr lock.  This one is missed by reads until size_gen moves
+	 *   again; the write grant's reply or the next size refresh of a
+	 *   write brings the size.
+	 */
+	if (offset <= 0 && len <= 0) {
+		bool own = offset == 0 ? atomic_read(&fi->write_self_fetch) :
+					 atomic_read(&fi->write_self_lock);
+
+		fuse_invalidate_attr_mask(inode, STATX_SIZE);
+		if (!own)
+			fuse_bump_size_gen(fi);
+	}
 	spin_unlock(&fi->lock);
 
 	if (fc->inval_inode_entries)

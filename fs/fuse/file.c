@@ -1381,6 +1381,55 @@ static size_t fuse_read_fault_window(struct kiocb *iocb, size_t count,
 	return min_t(size_t, size - offs, count);
 }
 
+/*
+ * A remote truncate reaches this node as a whole-file invalidate that marks
+ * the size stale and leaves i_size at the old, larger value.  A read inside
+ * that i_size asks nothing (fuse_read_needs_size() is for reads crossing
+ * it) and returns the page cache or zeros past the real end of file.  So
+ * after a whole-file invalidate that was not our own, read the size first.
+ * The size is read under the server's sattr PR lock, so it is exact, unlike
+ * the lower bound a read grant's reply carries.  Our own CW write grants, if
+ * any, are revoked by it; the count marks that invalidate as ours, and a
+ * reply it overtook is asked for once more.
+ *
+ * A remote truncate landing during this fetch in the same (0, 0) shape is
+ * taken for ours too and leaves size_gen alone.  If the size is still stale
+ * at the end, the fetch did not get it: move size_gen then, for whoever
+ * compares it.
+ *
+ * The caller has to be outside the coherency gate: nothing held under it may
+ * wait for the server.  Returns whether the size was fetched and applied in
+ * @fetched, so the caller can skip a second fetch.
+ */
+static int fuse_read_fetch_size(struct inode *inode, struct file *file,
+				bool *fetched)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	/* Ordered before the inval_mask test; see fuse_bump_size_gen() */
+	u64 size_gen = smp_load_acquire(&fi->size_gen);
+	int err;
+
+	*fetched = false;
+	if (!fuse_size_needs_server(inode) ||
+	    size_gen == READ_ONCE(fi->read_fetch_gen) ||
+	    !(READ_ONCE(fi->inval_mask) & STATX_SIZE))
+		return 0;
+
+	atomic_inc(&fi->write_self_fetch);
+	err = fuse_update_attributes(inode, file, STATX_SIZE);
+	if (!err && (READ_ONCE(fi->inval_mask) & STATX_SIZE))
+		err = fuse_update_attributes(inode, file, STATX_SIZE);
+	spin_lock(&fi->lock);
+	atomic_dec(&fi->write_self_fetch);
+	*fetched = !(fi->inval_mask & STATX_SIZE);
+	if (!*fetched)
+		fuse_bump_size_gen(fi);
+	spin_unlock(&fi->lock);
+	if (!err && *fetched)
+		WRITE_ONCE(fi->read_fetch_gen, size_gen);
+	return err;
+}
+
 static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
@@ -1395,16 +1444,23 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	ssize_t total = 0;
 	ssize_t res;
 	int lock_err = 0;
+	bool fetched;
 
 	/* A FUSE_READ or DLM read lock request below clears it again */
 	fuse_cached_read_set(file);
 
+	res = fuse_read_fetch_size(inode, file, &fetched);
+	if (res)
+		return res;
+
 	/*
 	 * In auto invalidate mode, always update attributes on read.
 	 * Otherwise, only update if we attempt to read past EOF (to ensure
-	 * i_size is up to date).
+	 * i_size is up to date).  Not when fuse_read_fetch_size() has just
+	 * fetched and applied the size: that was the same statx.
 	 */
-	if (fc->auto_inval_data || (iocb->ki_pos + count > i_size_read(inode))) {
+	if (!fetched && (fc->auto_inval_data ||
+			 (iocb->ki_pos + count > i_size_read(inode)))) {
 		int err;
 
 		if (fuse_read_needs_size(inode, iocb->ki_pos, count))
@@ -3637,6 +3693,7 @@ static int fuse_get_page_mkwrite_lock(struct file *file, loff_t offset, size_t l
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
 	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_inode *fi = get_fuse_inode(inode);
 	struct fuse_mount *fm = ff->fm;
 
 	FUSE_ARGS(args);
@@ -3662,7 +3719,10 @@ static int fuse_get_page_mkwrite_lock(struct file *file, loff_t offset, size_t l
 	args.out_numargs = 1;
 	args.out_args[0].size = sizeof(outarg);
 	args.out_args[0].value = &outarg;
+	/* A write lock request as well; see fuse_reverse_inval_inode(). */
+	atomic_inc(&fi->write_self_lock);
 	err = fuse_simple_request(fm, &args);
+	atomic_dec(&fi->write_self_lock);
 	/* As in fuse_get_dlm_lock(): such a connection has a DLM */
 	if (err == -ENOSYS && fc->append_lock)
 		err = -EIO;
