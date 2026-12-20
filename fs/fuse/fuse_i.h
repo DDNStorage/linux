@@ -187,10 +187,11 @@ struct fuse_inode {
 	u64 attr_version;
 
 	/*
-	 * Bumped under fi->lock on a whole-file invalidate, the shape a
-	 * remote truncate takes, other than one this node's own write
-	 * requests caused (see fuse_reverse_inval_inode()).  See
-	 * fuse_cache_write_iter().
+	 * Bumped under fi->lock whenever the file may have shrunk behind a
+	 * buffered write or a size reply: a local truncate, or a whole-file
+	 * invalidate (the shape a remote truncate takes) other than one this
+	 * node's own write requests caused (see fuse_reverse_inval_inode()).
+	 * See fuse_cache_write_iter() and fuse_size_raise_ok().
 	 */
 	u64 size_gen;
 

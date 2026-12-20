@@ -1430,15 +1430,27 @@ static void fuse_statx_light_merge(struct inode *inode, struct fuse_attr *attr,
  * fuse_change_attributes() left @attr: kept there, it is already i_size;
  * dropped as overtaken, it is the server's, and reporting i_size instead
  * would hand the caller a size the next stat contradicts.
+ *
+ * Only if no truncate has run since the request was sent: a local one
+ * moves size_gen and holds FUSE_I_SIZE_UNSTABLE while it runs, and a
+ * remote one reaches us as an invalidate that moves size_gen too.  The
+ * reply may predate either, and raising i_size from it would undo it.
  */
+static bool fuse_size_raise_ok(struct fuse_inode *fi, u64 size_gen)
+{
+	lockdep_assert_held(&fi->lock);
+	return fi->size_gen == size_gen &&
+	       !test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+}
+
 static void fuse_statx_raise_size(struct inode *inode, struct fuse_attr *attr,
-				  u64 size)
+				  u64 size, u64 size_gen)
 {
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	struct fuse_inode *fi = get_fuse_inode(inode);
 
 	spin_lock(&fi->lock);
-	if ((loff_t) size > inode->i_size) {
+	if ((loff_t) size > inode->i_size && fuse_size_raise_ok(fi, size_gen)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 		fuse_i_size_write(inode, size);
 		attr->size = size;
@@ -1465,6 +1477,8 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 	struct fuse_statx_out outarg;
 	struct fuse_mount *fm = get_fuse_mount(inode);
 	u64 attr_version = fuse_get_attr_version(fm->fc);
+	/* Ordered before the request; see fuse_size_raise_ok() */
+	u64 size_gen = smp_load_acquire(&get_fuse_inode(inode)->size_gen);
 	FUSE_ARGS(args);
 
 	/*
@@ -1534,7 +1548,7 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 		fuse_change_attributes(inode, &attr, &outarg.stat,
 				       ATTR_TIMEOUT(&outarg), attr_version);
 		if ((sx->mask & STATX_SIZE) && fuse_size_needs_server(inode))
-			fuse_statx_raise_size(inode, &attr, sx->size);
+			fuse_statx_raise_size(inode, &attr, sx->size, size_gen);
 	}
 
 	if (stat) {
@@ -1830,6 +1844,8 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 {
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	struct fuse_inode *fi = get_fuse_inode(inode);
+	/* Ordered before the request; see fuse_size_raise_ok() */
+	u64 size_gen = smp_load_acquire(&fi->size_gen);
 	loff_t size = 0;
 	int err;
 
@@ -1839,7 +1855,7 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 		return err;
 
 	spin_lock(&fi->lock);
-	if (size > inode->i_size) {
+	if (size > inode->i_size && fuse_size_raise_ok(fi, size_gen)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 		fuse_i_size_write(inode, size);
 	}
@@ -2526,8 +2542,13 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		filemap_fdatawait_keep_errors(mapping);
 	}
 
-	if (is_truncate)
+	if (is_truncate) {
+		/* Drop size replies that may predate the truncate. */
+		spin_lock(&fi->lock);
+		fuse_bump_size_gen(fi);
 		set_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+		spin_unlock(&fi->lock);
+	}
 
 	memset(&inarg, 0, sizeof(inarg));
 	memset(&outarg, 0, sizeof(outarg));
@@ -2615,6 +2636,11 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			fuse_range_lock_release(fi, &rlock);
 	}
 
+	if (is_truncate) {
+		spin_lock(&fi->lock);
+		fuse_bump_size_gen(fi);
+		spin_unlock(&fi->lock);
+	}
 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
 out:
 	if (fault_blocked)
@@ -2623,6 +2649,11 @@ out:
 	return 0;
 
 error:
+	if (is_truncate) {
+		spin_lock(&fi->lock);
+		fuse_bump_size_gen(fi);
+		spin_unlock(&fi->lock);
+	}
 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
 
 	if (fault_blocked)
