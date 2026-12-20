@@ -352,7 +352,7 @@ static void fuse_truncate_update_attr(struct inode *inode)
 
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
-	i_size_write(inode, 0);
+	fuse_i_size_write(inode, 0);
 	spin_unlock(&fi->lock);
 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
 }
@@ -1087,7 +1087,7 @@ static void fuse_read_update_size(struct inode *inode, loff_t size,
 	if (attr_ver >= fi->attr_version && size < inode->i_size &&
 	    !test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-		i_size_write(inode, size);
+		fuse_i_size_write(inode, size);
 	}
 	spin_unlock(&fi->lock);
 }
@@ -1680,7 +1680,7 @@ bool fuse_write_update_attr(struct inode *inode, loff_t pos, ssize_t written)
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	if (written > 0 && pos > inode->i_size) {
-		i_size_write(inode, pos);
+		fuse_i_size_write(inode, pos);
 		ret = true;
 	}
 	spin_unlock(&fi->lock);
@@ -2245,7 +2245,7 @@ static int fuse_cache_wr_append_kill_privs(struct file *file)
  * suid/sgid first, before the grant and outside the gate, because that can
  * wait for the server (see the comment before file_remove_privs() in
  * fuse_cache_write_iter()). Then takes the grant with FUSE_DLM_LOCK_APPEND
- * or finds it held, whose reply's size sets i_size (fuse_dlm_append_size()),
+ * or finds it held, whose reply's size sets i_size (fuse_dlm_grant_size()),
  * enters the gate and checks the grant over the tail from the page of
  * i_size again: a revoke between the reply and the gate means another
  * node may have moved the end of file, and the grant is requested again.
@@ -2404,11 +2404,12 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (fc->writeback_cache) {
 		/*
 		 * Update size (EOF optimization) and mode (SUID clearing).
-		 * An append on the append grant path takes the size from its
-		 * grant.
+		 * On an append lock connection the size comes with the write
+		 * grant, an append's and an ordinary write's alike.
 		 */
 		err = fuse_update_attributes(mapping->host, file,
-					     append_grant ? STATX_MODE :
+					     fc->dlm && fc->append_lock ?
+					     STATX_MODE :
 					     (STATX_SIZE | STATX_MODE));
 		if (err)
 			return err;
@@ -3573,10 +3574,19 @@ static int fuse_write_end(struct file *file, struct address_space *mapping,
 		SetPageUptodate(page);
 	}
 
-	if (pos > inode->i_size)
-		i_size_write(inode, pos);
-
+	/*
+	 * Under fi->lock and after dirtying the page: a write grant reply
+	 * applies its size without the inode lock (fuse_dlm_grant_size()).
+	 */
 	set_page_dirty(page);
+	if (pos > inode->i_size) {
+		struct fuse_inode *fi = get_fuse_inode(inode);
+
+		spin_lock(&fi->lock);
+		if (pos > inode->i_size)
+			fuse_i_size_write(inode, pos);
+		spin_unlock(&fi->lock);
+	}
 
 unlock:
 	unlock_page(page);

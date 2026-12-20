@@ -160,6 +160,15 @@ struct fuse_inode {
 	/** Version of last attribute change */
 	u64 attr_version;
 
+	/*
+	 * Moved by every change of i_size, under fi->lock, through
+	 * fuse_i_size_write().  Unlike attr_version, which every attribute
+	 * update moves and which drops replies overtaken by it, it tells only
+	 * whether i_size changed, also when it changed back to the same value.
+	 * See fuse_dlm_grant_size().
+	 */
+	u64 size_seq;
+
 	union {
 		/* read/write io cache (regular file only) */
 		struct {
@@ -1209,6 +1218,15 @@ static inline int invalid_nodeid(u64 nodeid)
 static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
 {
 	return atomic64_read(&fc->attr_version);
+}
+
+/* i_size_write() for a fuse inode: also moves fi->size_seq */
+static inline void fuse_i_size_write(struct inode *inode, loff_t size)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+
+	WRITE_ONCE(fi->size_seq, fi->size_seq + 1);
+	i_size_write(inode, size);
 }
 
 static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)
