@@ -1801,7 +1801,7 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 	spin_lock(&fi->lock);
 	if (size > inode->i_size) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-		i_size_write(inode, size);
+		fuse_i_size_write(inode, size);
 	}
 	spin_unlock(&fi->lock);
 
@@ -2429,7 +2429,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			if (fc->dlm && fc->writeback_cache)
 				fuse_dlm_cache_release_locks(fi);
 			spin_lock(&fi->lock);
-			i_size_write(inode, 0);
+			fuse_i_size_write(inode, 0);
 			spin_unlock(&fi->lock);
 			truncate_pagecache(inode, 0);
 			if (range_locked)
@@ -2547,7 +2547,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	oldsize = inode->i_size;
 	/* see the comment in fuse_change_attributes() */
 	if (!is_wb || is_truncate)
-		i_size_write(inode, outarg.attr.size);
+		fuse_i_size_write(inode, outarg.attr.size);
 
 	spin_unlock(&fi->lock);
 
