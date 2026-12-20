@@ -4122,7 +4122,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 		}
 
 		/*
-		 * A fault at or past the page holding i_size gets SIGBUS
+		 * A fault past the page holding i_size gets SIGBUS
 		 * from filemap_fault(), and under dlm i_size may be stale:
 		 * another node may have written past it under a lock
 		 * compatible with this node's.  Fetch the size, as a read

@@ -170,10 +170,11 @@ struct fuse_inode {
 	u64 size_seq;
 
 	/*
-	 * Bumped under fi->lock on a whole-file invalidate, the shape a
-	 * remote truncate takes, other than one this node's own requests
+	 * Bumped under fi->lock whenever the file may have shrunk behind a
+	 * size reply: a local truncate, or a whole-file invalidate (the shape
+	 * a remote truncate takes) other than one this node's own requests
 	 * caused (see fuse_reverse_inval_inode()).  See
-	 * fuse_read_fetch_size().
+	 * fuse_read_fetch_size() and fuse_size_raise_ok().
 	 */
 	u64 size_gen;
 
