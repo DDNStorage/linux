@@ -1141,8 +1141,9 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	 * - (0, 0) during a size fetch.  The fetch reads the size after the
 	 *   truncate, or its reply is dropped for the attr_version bump above
 	 *   and it asks again.  A fetch that ends with the size still marked
-	 *   stale records nothing, and its write starts over to ask once
-	 *   more; see fuse_wb_cache_write_iter().
+	 *   stale records nothing: a write's starts over to ask once more (see
+	 *   fuse_wb_cache_write_iter()), and a read's moves size_gen itself, so
+	 *   writers fetch again (see fuse_read_fetch_size()).
 	 *
 	 * - (-1, 0) during a write lock request, so with no range grant under
 	 *   our sattr lock: the first IO on the inode, or the first after a

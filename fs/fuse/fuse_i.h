@@ -242,9 +242,17 @@ struct fuse_inode {
 	u64 size_seq;
 
 	/*
+	 * size_gen as of the last size a buffered read fetched from the
+	 * server.  See fuse_read_fetch_size().
+	 */
+	u64 read_fetch_gen;
+
+	/*
 	 * Requests of this node's own write paths in flight on the inode:
-	 * the size fetch of a buffered write, and the DLM write lock
-	 * requests of a buffered write, of grant-ahead and of a store fault.
+	 * the size fetch of a buffered write or of a buffered read
+	 * (fuse_read_fetch_size(), which moves size_gen itself when it ends
+	 * without the size), and the DLM write lock requests of a buffered
+	 * write, of grant-ahead and of a store fault.
 	 * Each takes the server's sattr lock in a mode that conflicts with
 	 * the one the other left us, so the server revokes our own lock to
 	 * serve it, and the revoke reaches fuse_reverse_inval_inode() as a
