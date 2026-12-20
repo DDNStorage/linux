@@ -1946,23 +1946,6 @@ static void fuse_wb_readahead(struct readahead_control *rac)
 static ssize_t fuse_direct_read_iter(struct kiocb *iocb, struct iov_iter *to);
 
 /*
- * Whether the size has to come from the server rather than from the attribute
- * cache.
- *
- * Under dlm the size is the server's, and nothing here expires it: a recorded
- * grant is never requested again, and an append another node makes outside
- * every range this node holds a grant on revokes nothing, so no notify marks
- * the attributes stale.  What is left is the attribute timeout, and it says
- * nothing about the cluster.
- */
-static bool fuse_size_needs_server(struct inode *inode)
-{
-	struct fuse_conn *fc = get_fuse_conn(inode);
-
-	return fc->writeback_cache && S_ISREG(inode->i_mode);
-}
-
-/*
  * A read stops at i_size, so one crossing a stale i_size stops short of bytes
  * another node has already written.  Ask the server for the size first.
  *
@@ -5650,6 +5633,29 @@ static vm_fault_t fuse_wb_filemap_fault(struct vm_fault *vmf)
 		 */
 		qlease = fc->quota_lease && !fuse_qlease_quota_off(fc) &&
 			 (vmf->flags & FAULT_FLAG_WRITE);
+	}
+
+	/*
+	 * A fault at or past the page holding i_size gets SIGBUS from
+	 * filemap_fault(), and under dlm i_size may be stale: another
+	 * node may have written past it under a lock compatible with
+	 * this node's.  Fetch the size, as a read crossing i_size does
+	 * (fuse_read_needs_size()), with the fault lock dropped, and
+	 * retry.  Only on the first pass: a retried fault
+	 * (FAULT_FLAG_TRIED) past the fetched size is a real SIGBUS,
+	 * and fetching again would loop.
+	 */
+	if (fuse_size_needs_server(inode) &&
+	    vmf->pgoff >= DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE) &&
+	    (vmf->flags & FAULT_FLAG_ALLOW_RETRY) &&
+	    !(vmf->flags & FAULT_FLAG_TRIED)) {
+		if (vmf->flags & FAULT_FLAG_RETRY_NOWAIT)
+			return VM_FAULT_RETRY;
+		file = get_file(file);
+		release_fault_lock(vmf);
+		fuse_update_attributes_sync(inode, file, STATX_SIZE);
+		fput(file);
+		return VM_FAULT_RETRY;
 	}
 
 	/* Cleared again by a fill or a read lock request */
