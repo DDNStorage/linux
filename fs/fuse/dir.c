@@ -1623,26 +1623,39 @@ static void fuse_statx_light_merge(struct inode *inode, struct fuse_attr *attr,
  * fuse_change_attributes() left @attr: kept there, it is already i_size;
  * dropped as overtaken, it is the server's, and reporting i_size instead
  * would hand the caller a size the next stat contradicts.
+ *
+ * Only if no truncate has run since the request was sent: a local one
+ * moves size_gen and holds FUSE_I_SIZE_UNSTABLE while it runs, and a
+ * remote one reaches us as an invalidate that moves size_gen too.  The
+ * reply may predate either, and raising i_size from it would undo it.
  */
+static bool fuse_size_raise_ok(struct fuse_inode *fi, u64 size_gen)
+{
+	lockdep_assert_held(&fi->lock);
+	return fi->size_gen == size_gen &&
+	       !test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
+}
+
 static void fuse_statx_raise_size(struct inode *inode, struct fuse_attr *attr,
-				  u64 size)
+				  u64 size, u64 size_gen)
 {
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	struct fuse_inode *fi = get_fuse_inode(inode);
-
+	bool raised = false;
 	loff_t old;
 
 	spin_lock(&fi->lock);
 	old = inode->i_size;
-	if ((loff_t) size > old) {
+	if ((loff_t) size > old && fuse_size_raise_ok(fi, size_gen)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 		fuse_i_size_write(inode, size);
 		attr->size = size;
+		raised = true;
 	}
 	spin_unlock(&fi->lock);
 	trace_fuse_isize_change(inode, old, size,
-				(loff_t) size > old ? FUSE_ISIZE_STAT_RAISE :
-						     FUSE_ISIZE_STAT_REPLY);
+				raised ? FUSE_ISIZE_STAT_RAISE :
+					 FUSE_ISIZE_STAT_REPLY);
 }
 
 /*
@@ -1664,6 +1677,8 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 	struct fuse_statx_out outarg;
 	struct fuse_mount *fm = get_fuse_mount(inode);
 	u64 attr_version = fuse_get_attr_version(fm->fc);
+	/* Ordered before the request; see fuse_size_raise_ok() */
+	u64 size_gen = smp_load_acquire(&get_fuse_inode(inode)->size_gen);
 	FUSE_ARGS(args);
 
 	/*
@@ -1733,7 +1748,7 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 		fuse_change_attributes(inode, &attr, &outarg.stat,
 				       ATTR_TIMEOUT(&outarg), attr_version);
 		if ((sx->mask & STATX_SIZE) && fuse_size_needs_server(inode))
-			fuse_statx_raise_size(inode, &attr, sx->size);
+			fuse_statx_raise_size(inode, &attr, sx->size, size_gen);
 	}
 
 	if (stat) {
@@ -2029,6 +2044,8 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 {
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	struct fuse_inode *fi = get_fuse_inode(inode);
+	/* Ordered before the request; see fuse_size_raise_ok() */
+	u64 size_gen = smp_load_acquire(&fi->size_gen);
 	loff_t size = 0;
 	int err;
 
@@ -2038,7 +2055,7 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 		return err;
 
 	spin_lock(&fi->lock);
-	if (size > inode->i_size) {
+	if (size > inode->i_size && fuse_size_raise_ok(fi, size_gen)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 		fuse_i_size_write(inode, size);
 	}
