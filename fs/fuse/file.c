@@ -352,7 +352,7 @@ static void fuse_truncate_update_attr(struct inode *inode)
 
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
-	i_size_write(inode, 0);
+	fuse_i_size_write(inode, 0);
 	spin_unlock(&fi->lock);
 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
 }
@@ -1314,7 +1314,7 @@ static void fuse_read_update_size(struct inode *inode, loff_t size,
 	if (attr_ver >= fi->attr_version && size < inode->i_size &&
 	    !test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-		i_size_write(inode, size);
+		fuse_i_size_write(inode, size);
 	}
 	spin_unlock(&fi->lock);
 }
@@ -1947,7 +1947,7 @@ bool fuse_write_update_attr(struct inode *inode, loff_t pos, ssize_t written)
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	if (written > 0 && pos > inode->i_size) {
-		i_size_write(inode, pos);
+		fuse_i_size_write(inode, pos);
 		ret = true;
 	}
 	spin_unlock(&fi->lock);
@@ -2498,7 +2498,7 @@ static int fuse_cache_wr_append_kill_privs(struct file *file)
  * kiocb_modified() in __fuse_cache_write_iter()). Then takes an INIT range
  * lock over the whole file, takes the grant with FUSE_DLM_LOCK_APPEND or
  * finds it held, and moves the range lock to LOCKED. The reply's size sets
- * i_size (fuse_dlm_append_size()), and generic_write_checks() puts ki_pos
+ * i_size (fuse_dlm_grant_size()), and generic_write_checks() puts ki_pos
  * there for IOCB_APPEND as for any append. From the reply on, the range
  * lock is READY or LOCKED: another node's append or truncate has to revoke
  * this node's grant, and the revoke and its invalidate wait for the range
@@ -2831,7 +2831,8 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 		 * range lock is LOCKED sends such a write back here; see
 		 * fuse_cache_write_iter().
 		 */
-		bool fetch_size = fc->dlm && !(file->f_flags & O_APPEND) &&
+		bool fetch_size = fc->dlm && !fc->append_lock &&
+				  !(file->f_flags & O_APPEND) &&
 				  iocb->ki_pos + (loff_t)iov_iter_count(from) <
 					  i_size_read(inode) &&
 				  size_gen != READ_ONCE(fi->write_size_gen) &&
@@ -4796,7 +4797,7 @@ static int fuse_write_end(struct file *file, struct address_space *mapping,
 
 		spin_lock(&fi->lock);
 		if (pos > inode->i_size)
-			i_size_write(inode, pos);
+			fuse_i_size_write(inode, pos);
 		spin_unlock(&fi->lock);
 	}
 

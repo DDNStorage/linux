@@ -482,10 +482,12 @@ TRACE_EVENT(fuse_write_size_check,
 );
 
 /*
- * The size an append grant reply carried, applied by fuse_dlm_append_size():
- * i_size moved from old to new_size (equal when the size changed nothing).
- * replace: the mapping had no dirty or writeback folio, so the size replaced
- * i_size, also when that lowered it; otherwise it only raised i_size.
+ * The size a write grant reply carried, an append's or an ordinary write's,
+ * applied by fuse_dlm_grant_size(): i_size moved from old to new_size (equal
+ * when the size changed nothing).  replace: the mapping had no dirty or
+ * writeback folio, and for an ordinary write i_size had not changed since the
+ * request was sent, so the size replaced i_size, also when that lowered it;
+ * otherwise it only raised i_size.
  */
 TRACE_EVENT(fuse_grant_size,
 	TP_PROTO(struct inode *inode, u64 size, loff_t old, loff_t new_size,
