@@ -1810,6 +1810,25 @@ void fuse_truncate_server_times(struct inode *inode, struct file *file);
 int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 				u32 mask);
 
+/*
+ * Whether the size has to come from the server rather than from the attribute
+ * cache.
+ *
+ * Under dlm the size is the server's, and nothing here expires it: a recorded
+ * grant is never requested again, and an append another node makes outside
+ * every range this node holds a grant on revokes nothing, so no notify marks
+ * the attributes stale.  Nor does a write another node makes under a lock
+ * compatible with the one this node holds, such as a second CW.  What is left
+ * is the attribute timeout, and it says nothing about the cluster; with the
+ * metadata cache it never expires.
+ */
+static inline bool fuse_size_needs_server(struct inode *inode)
+{
+	struct fuse_conn *fc = get_fuse_conn(inode);
+
+	return fc->dlm && fc->writeback_cache && S_ISREG(inode->i_mode);
+}
+
 void fuse_flush_writepages(struct inode *inode);
 /* fuse_writeback_promote() reasons, printed by the trace event of that name */
 #define FUSE_PROMOTE_REVOKE	0
