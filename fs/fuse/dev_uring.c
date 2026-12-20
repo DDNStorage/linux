@@ -45,14 +45,16 @@ static inline void io_uring_cmd_private_sz_check(size_t cmd_sz)
 #endif
 
 /*
- * Send each request to the least loaded io-uring queue of the submitting
- * CPU's NUMA node, by bytes in flight, instead of the queue the CPU maps to.
- * On by default; queue_balance=0 restores the CPU-to-queue map.
+ * Send each foreground request to the least loaded io-uring queue of the
+ * submitting CPU's NUMA node, by bytes in flight, instead of the queue the
+ * CPU maps to. Background requests keep the CPU-to-queue map, see
+ * fuse_uring_select_queue(). On by default; queue_balance=0 restores the map
+ * for all requests.
  */
 static bool __read_mostly queue_balance = true;
 module_param(queue_balance, bool, 0644);
 MODULE_PARM_DESC(queue_balance,
-		 "Pick the least loaded NUMA-local io-uring queue for each request (default on)");
+		 "Pick the least loaded NUMA-local io-uring queue for each foreground request (default on)");
 
 /* Fixed cost of a request on top of its bytes, about one page copy */
 #define FUSE_URING_REQ_LOAD 4096
@@ -2013,39 +2015,30 @@ static void fuse_uring_send_prepared_in_task(struct io_uring_cmd *cmd,
 /*
  * A foreground request goes to the submitting CPU's own queue while that
  * queue holds at most FUSE_URING_OWN_LOAD_MAX, else to the least loaded queue
- * of the CPU's NUMA node. A background request, such as writeback, skips the
- * own queue and takes the least loaded of the node's other queues, which
- * keeps the own queue free for the CPU's foreground requests, as the
- * CPU-to-queue map does by moving background requests to cpu + 1. It falls
- * back to the own queue when the node has no other.
+ * of the CPU's NUMA node.
  *
- * The scan starts at the CPU's own position (one past it for background
- * requests), so CPUs that see the same loads at the same time spread over
- * different queues.
+ * The scan starts at the CPU's own position, so CPUs that see the same loads
+ * at the same time spread over different queues.
  */
 static struct fuse_ring_queue *
-fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu,
-			   bool background)
+fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu)
 {
 	struct fuse_ring_queue *own, *queue, *best = NULL;
 	unsigned long load, best_load = ULONG_MAX;
 	int node = cpu_to_node(cpu);
-	unsigned int qid, start;
+	unsigned int qid;
 
 	if (node >= ring->nr_numa_nodes ||
 	    !READ_ONCE(ring->numa_q_map[node].nr_queues))
 		return NULL;
 
 	own = READ_ONCE(ring->queues[cpu]);
-	if (!background && own &&
-	    READ_ONCE(own->load) <= FUSE_URING_OWN_LOAD_MAX)
+	if (own && READ_ONCE(own->load) <= FUSE_URING_OWN_LOAD_MAX)
 		return own;
 
-	start = background ? (cpu + 1) % ring->max_nr_queues : cpu;
-	for_each_cpu_wrap(qid, ring->numa_q_map[node].registered_q_mask,
-			  start) {
+	for_each_cpu_wrap(qid, ring->numa_q_map[node].registered_q_mask, cpu) {
 		queue = READ_ONCE(ring->queues[qid]);
-		if (!queue || (background && queue == own))
+		if (!queue)
 			continue;
 		load = READ_ONCE(queue->load);
 		if (load < best_load) {
@@ -2065,10 +2058,16 @@ static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
 	unsigned int cpu = task_cpu(current);
 	struct fuse_ring_queue *queue, *primary_queue = NULL;
 
-	if (READ_ONCE(queue_balance)) {
+	/*
+	 * Background requests keep the CPU-to-queue map below. Writeback of a
+	 * file is submitted by one flusher on behalf of all its writers; spread
+	 * over every queue of the flusher's NUMA node, it keeps all of that
+	 * node's fuse server threads busy, and the synchronous requests of the
+	 * node's tasks (DLM locks, page reads of partial writes) wait behind it.
+	 */
+	if (READ_ONCE(queue_balance) && !background) {
 		queue = fuse_uring_select_balanced(ring,
-						   cpu % ring->max_nr_queues,
-						   background);
+						   cpu % ring->max_nr_queues);
 		if (queue)
 			return queue;
 	}
