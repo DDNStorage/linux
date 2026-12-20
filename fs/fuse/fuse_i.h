@@ -202,6 +202,15 @@ struct fuse_inode {
 	u64 write_size_gen;
 
 	/*
+	 * Moved by every change of i_size, under fi->lock, through
+	 * fuse_i_size_write().  Unlike attr_version, which every attribute
+	 * update moves and which drops replies overtaken by it, it tells only
+	 * whether i_size changed, also when it changed back to the same value.
+	 * See fuse_dlm_grant_size().
+	 */
+	u64 size_seq;
+
+	/*
 	 * Requests of this node's own write paths in flight on the inode:
 	 * the size fetch of a buffered write, and the DLM write lock
 	 * requests of a buffered write, of grant-ahead and of a store fault.
@@ -1401,6 +1410,15 @@ static inline int invalid_nodeid(u64 nodeid)
 static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
 {
 	return atomic64_read(&fc->attr_version);
+}
+
+/* i_size_write() for a fuse inode: also moves fi->size_seq */
+static inline void fuse_i_size_write(struct inode *inode, loff_t size)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+
+	WRITE_ONCE(fi->size_seq, fi->size_seq + 1);
+	i_size_write(inode, size);
 }
 
 static inline void fuse_bump_size_gen(struct fuse_inode *fi)
