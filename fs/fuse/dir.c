@@ -1406,6 +1406,32 @@ static void fuse_statx_light_merge(struct inode *inode, struct fuse_attr *attr,
 }
 
 /*
+ * fuse_change_attributes() drops a reply that an update landing since has
+ * overtaken, so i_size can stay below the size the server just reported,
+ * while the caller's stat would report the reply's.  A program sizing a
+ * mapping from that stat then faults past i_size and gets SIGBUS.  A larger
+ * size from a locked reply is a lower bound on the file, as in
+ * fuse_update_attributes_sync(): take it.  A smaller one is left as
+ * fuse_change_attributes() left @attr: kept there, it is already i_size;
+ * dropped as overtaken, it is the server's, and reporting i_size instead
+ * would hand the caller a size the next stat contradicts.
+ */
+static void fuse_statx_raise_size(struct inode *inode, struct fuse_attr *attr,
+				  u64 size)
+{
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_inode *fi = get_fuse_inode(inode);
+
+	spin_lock(&fi->lock);
+	if ((loff_t) size > inode->i_size) {
+		fi->attr_version = atomic64_inc_return(&fc->attr_version);
+		fuse_i_size_write(inode, size);
+		attr->size = size;
+	}
+	spin_unlock(&fi->lock);
+}
+
+/*
  * @param sx_mask request mask send to to fuse-server
  * @param mandatory_sx_mask subset of (or complete) sx_mask that the server
  * has to fulfill
@@ -1492,6 +1518,8 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 	} else if (sx->mask & STATX_BASIC_STATS) {
 		fuse_change_attributes(inode, &attr, &outarg.stat,
 				       ATTR_TIMEOUT(&outarg), attr_version);
+		if ((sx->mask & STATX_SIZE) && fuse_size_needs_server(inode))
+			fuse_statx_raise_size(inode, &attr, sx->size);
 	}
 
 	if (stat) {
@@ -1717,6 +1745,18 @@ retry:
 	else if (flags & AT_STATX_DONT_SYNC)
 		sync = false;
 	else if (sx_mask & inval_mask & ~cache_mask)
+		sync = true;
+	else if (stat && (sx_mask & STATX_SIZE) && fuse_size_needs_server(inode))
+		/*
+		 * A stat reports the size, and under dlm the cached one is
+		 * only what this node last saw: another node may have written
+		 * past it under a lock compatible with this node's, which
+		 * revokes nothing here.  Ask the server, which takes a lock
+		 * that makes such writers flush first.  Not forced, so a
+		 * light request stays light.  fuse_update_attributes() callers
+		 * pass no @stat and keep the cache: those that need the size
+		 * fetch it themselves, outside their locks.
+		 */
 		sync = true;
 	else
 		sync = time_before64(fi->i_time, get_jiffies_64());
