@@ -739,7 +739,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	 * Only update i_size if SIZE was actually returned by the server.
 	 */
 	if (have_size && !(cache_mask & STATX_SIZE)) {
-		i_size_write(inode, attr->size);
+		fuse_i_size_write(inode, attr->size);
 		if (oldsize != attr->size)
 			trace_fuse_isize_change(inode, oldsize, attr->size,
 						FUSE_ISIZE_ATTR);
