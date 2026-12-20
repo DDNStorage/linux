@@ -228,7 +228,9 @@ TRACE_EVENT(fuse_writepage_nomem,
 #define FUSE_ISIZE_REASONS				\
 	EM( FUSE_ISIZE_WRITE_CLAIM,	"write_claim")	\
 	EM( FUSE_ISIZE_WRITE_RETRACT,	"write_retract")\
-	EMe(FUSE_ISIZE_ATTR,		"attr")
+	EM( FUSE_ISIZE_ATTR,		"attr")		\
+	EM( FUSE_ISIZE_STAT_REPLY,	"stat_reply")	\
+	EMe(FUSE_ISIZE_STAT_RAISE,	"stat_raise")
 
 #undef EM
 #undef EMe
