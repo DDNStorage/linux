@@ -405,6 +405,13 @@ enum {
 	 * mapping in the page cache.
 	 */
 	FUSE_I_SHARED_WRITE_MMAP,
+	/*
+	 * With the writeback cache: a writeback completed since the last
+	 * flush, so i_blocks may have changed on the server.  Set by
+	 * fuse_writepage_end(), cleared by the flush, which then marks
+	 * STATX_BLOCKS stale.
+	 */
+	FUSE_I_BLOCKS_WRITTEN,
 };
 
 struct fuse_conn;
