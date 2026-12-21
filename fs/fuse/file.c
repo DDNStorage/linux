@@ -352,7 +352,14 @@ static void fuse_truncate_update_attr(struct inode *inode)
 
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
-	fuse_i_size_write(inode, 0);
+	i_size_write(inode, 0);
+	/*
+	 * A truncate, like the one in fuse_do_setattr(): a size reply sent
+	 * before it must not raise i_size back (fuse_size_raise_ok()), and
+	 * the server's size is 0 now, the floor too.
+	 */
+	fuse_bump_size_gen(fi);
+	fuse_size_floor_set(fi, 0);
 	spin_unlock(&fi->lock);
 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
 }
@@ -1309,7 +1316,7 @@ static void fuse_read_update_size(struct inode *inode, loff_t size,
 	if (attr_ver >= fi->attr_version && size < inode->i_size &&
 	    !test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-		fuse_i_size_write(inode, size);
+		i_size_write(inode, size);
 	}
 	spin_unlock(&fi->lock);
 }
@@ -1607,13 +1614,13 @@ static size_t fuse_read_fault_window(struct kiocb *iocb, size_t count,
  * The count is shared with the write path's fetch, so a remote truncate
  * landing during this fetch in the same (0, 0) shape is taken for ours too
  * and leaves size_gen alone.  If the size is still stale at the end, the
- * fetch did not get it: move size_gen then, so that writers, which compare
- * it with write_size_gen, fetch the size again rather than write into a
- * stale end of file.
+ * fetch did not get it, or it got a smaller size that the caller applies
+ * next (fuse_apply_size_shrink()): move size_gen then, so that writers,
+ * which compare it with write_size_gen, fetch the size again rather than
+ * write into a stale end of file.
  *
- * The caller has to be outside the IO range lock: applying a smaller size
- * takes the tail out of the page cache.  Returns whether the size was
- * fetched and applied in @fetched, so the caller can skip a second fetch.
+ * Returns whether the size was fetched and applied in @fetched, so the
+ * caller can skip a second fetch.
  */
 static int fuse_read_fetch_size(struct inode *inode, struct file *file,
 				bool *fetched)
@@ -1660,6 +1667,11 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	fuse_cached_read_set(file);
 
 	res = fuse_read_fetch_size(inode, file, &fetched);
+	if (res)
+		return res;
+	/* A smaller size that may be a remote truncate is applied first */
+	res = fuse_apply_size_shrink(inode, file,
+				     iocb->ki_flags & IOCB_NOWAIT);
 	if (res)
 		return res;
 
@@ -1969,9 +1981,12 @@ bool fuse_write_update_attr(struct inode *inode, loff_t pos, ssize_t written)
 	spin_lock(&fi->lock);
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	if (written > 0 && pos > inode->i_size) {
-		fuse_i_size_write(inode, pos);
+		i_size_write(inode, pos);
 		ret = true;
 	}
+	/* The server wrote up to @pos; see fuse_size_floor_check() */
+	if (written > 0)
+		fuse_size_floor_raise(fi, pos);
 	spin_unlock(&fi->lock);
 
 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
@@ -3296,20 +3311,25 @@ static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from
 			/*
 			 * A size_gen bump since the size check at the top may
 			 * be a remote truncate that landed before our grant,
-			 * leaving i_size stale again.  The invalidates this
-			 * write's own requests cause do not bump it;
+			 * leaving i_size stale again; so may this write's
+			 * grant reply showing a smaller size after a revoke
+			 * (FUSE_I_SHRINK_PENDING).  The invalidates this
+			 * write's own requests cause do not bump size_gen;
 			 * fuse_reverse_inval_inode() names the remote truncate
 			 * that this misses.  A truncate below the end of this
 			 * write can no longer land now: it has to revoke our
 			 * grant, and the LOCKED range lock holds that off.
-			 * Nothing has been copied yet, so a write ending below
-			 * i_size drops the locks and starts over to fetch the
-			 * size; any other does not need it.
+			 * Nothing has been copied yet, so the write drops the
+			 * locks and starts over: the caller first applies a
+			 * pending shrink under the exclusive inode lock, and a
+			 * write ending below i_size fetches the size.  Any
+			 * other write does not need it.
 			 */
 			if (size_moved &&
-			    READ_ONCE(fi->size_gen) != size_gen &&
-			    iocb->ki_pos + (loff_t)iov_iter_count(from) <
-				    i_size_read(inode)) {
+			    (test_bit(FUSE_I_SHRINK_PENDING, &fi->state) ||
+			     (READ_ONCE(fi->size_gen) != size_gen &&
+			      iocb->ki_pos + (loff_t)iov_iter_count(from) <
+				      i_size_read(inode)))) {
 				trace_fuse_write_size_check(inode, size_gen,
 							    READ_ONCE(fi->size_gen),
 							    true, false);
@@ -3491,6 +3511,12 @@ static ssize_t fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ssize_t ret;
 
 	do {
+		/* A smaller size that may be a remote truncate is applied first */
+		ret = fuse_apply_size_shrink(file_inode(iocb->ki_filp),
+					     iocb->ki_filp,
+					     iocb->ki_flags & IOCB_NOWAIT);
+		if (ret)
+			return ret;
 		size_moved = false;
 		ret = __fuse_cache_write_iter(iocb, from,
 					      tries ? &size_moved : NULL,
@@ -4344,6 +4370,10 @@ static void fuse_writepage_end(struct fuse_mount *fm, struct fuse_args *args,
 	if (!fc->writeback_cache)
 		fuse_invalidate_attr_mask(inode, FUSE_STATX_MODIFY);
 	spin_lock(&fi->lock);
+	/* The server has these bytes now; see fuse_size_floor_check() */
+	if (!error && wpa->ia.write.out.size)
+		fuse_size_floor_raise(fi, wpa->ia.write.in.offset +
+					  wpa->ia.write.out.size);
 	if (!RB_EMPTY_NODE(&wpa->writepages_entry))
 		rb_erase(&wpa->writepages_entry, &fi->writepages);
 	fi->writectr--;
@@ -4804,7 +4834,7 @@ static int fuse_write_end(const struct kiocb *iocb,
 
 		spin_lock(&fi->lock);
 		if (pos > inode->i_size)
-			fuse_i_size_write(inode, pos);
+			i_size_write(inode, pos);
 		spin_unlock(&fi->lock);
 	}
 
@@ -6037,6 +6067,9 @@ static loff_t fuse_file_llseek(struct file *file, loff_t offset, int whence)
 		if (fuse_size_needs_server(inode)) {
 			retval = fuse_update_attributes_sync(inode, file,
 							     STATX_SIZE);
+			if (!retval)
+				retval = fuse_apply_size_shrink(inode, file,
+								false);
 			if (retval)
 				break;
 		}
