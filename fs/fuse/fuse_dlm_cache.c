@@ -729,34 +729,26 @@ static bool fuse_mapping_clean(struct address_space *mapping)
  * grant first and the size read for a new grant is after the truncate.
  * Other nodes holding CW may have extended the file without writing it
  * back, so for an ordinary write the size is a lower bound, but only this
- * node's own writes and theirs above it can be past it. It is taken as for
- * an append, except that the request is sent without the inode lock (a store
- * fault, and the first request of a write), so local writers and truncates
- * go on meanwhile:
+ * node's own writes and theirs above it can be past it. An ordinary write
+ * only raises i_size with it: the request is sent without the inode lock (a
+ * store fault, and the first request of a write), so another local writer may
+ * be extending the file, or copying below a stale i_size, with the mapping
+ * still clean. Lowering i_size and truncating the page cache would drop that
+ * writer's data. A smaller size is a remote truncate only if it is below the
+ * size floor sampled when the request was sent (@sent,
+ * fuse_size_floor_check()); fuse_apply_size_shrink() then lowers i_size under
+ * the exclusive inode lock. An append (@append) holds its inode lock
+ * exclusive, so it replaces i_size in place.
  *
- * - The size replaces i_size only if fi->size_seq, which every change of
- *   i_size moves, still is @sent_version, its value when the request was
- *   sent. i_size returning to the value sampled would not show a change
- *   (ABA). Otherwise it only raises i_size.
- * - It is applied before the grant is recorded, and only if no revoke was
- *   processed since the request was sent (@gen). A truncate revokes the
- *   grant before it completes, so a size from before it is dropped here and
- *   cannot undo it. The grant is then not recorded either and requested
- *   again, with a fresh size.
- * - A lower size means a truncate, which revoked every grant, and this is
- *   the first write grant since: no writer is copying past the size under
- *   a grant, so the page cache there is dropped without the coherency gate.
- *   Taking the gate here could deadlock: a write holds its read side while
- *   it faults in its source, and that fault can get here.
- * - fuse_write_end() dirties the folio before it raises i_size, and both
- *   samples are taken under fi->lock: a sample that has the new size_seq
- *   finds the mapping dirty.
- *
- * An append passes NULL for @sent_version.
+ * An ordinary write's size is applied before the grant is recorded, and only
+ * if no revoke was processed since the request was sent (@gen). A truncate
+ * revokes the grant before it completes, so a size from before it is dropped
+ * here and cannot undo it. The grant is then not recorded either and requested
+ * again, with a fresh size.
  */
 static void fuse_dlm_grant_size(struct inode *inode, u64 size,
-				bool sent_clean, const u64 *sent_version,
-				uint64_t gen)
+				bool sent_clean, bool append,
+				const struct fuse_size_floor *sent, uint64_t gen)
 {
 	struct fuse_inode *fi = get_fuse_inode(inode);
 	struct fuse_conn *fc = get_fuse_conn(inode);
@@ -764,17 +756,28 @@ static void fuse_dlm_grant_size(struct inode *inode, u64 size,
 	loff_t old;
 
 	spin_lock(&fi->lock);
-	if (sent_version && fuse_dlm_revoke_gen(fi) != gen) {
+	if (!append && fuse_dlm_revoke_gen(fi) != gen) {
 		spin_unlock(&fi->lock);
 		return;
 	}
 	old = i_size_read(inode);
-	replace = sent_clean && fuse_mapping_clean(inode->i_mapping) &&
-		  (!sent_version || fi->size_seq == *sent_version);
+	/*
+	 * Only an append replaces i_size: it holds the inode lock exclusive,
+	 * so no other local writer can have extended the file or dirtied a
+	 * page that the server's size does not cover yet.  An ordinary write
+	 * may not hold it, and another writer's copy can be in flight while
+	 * the mapping still looks clean, so its reply only raises i_size; a
+	 * smaller size that may be a remote truncate is noted and applied by
+	 * fuse_apply_size_shrink().
+	 */
+	replace = append && sent_clean &&
+		  fuse_mapping_clean(inode->i_mapping);
 	if (replace ? (loff_t)size != old : (loff_t)size > old) {
-		fuse_i_size_write(inode, size);
+		i_size_write(inode, size);
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	}
+	fuse_size_floor_check(inode, size, sent, true);
+	fuse_size_floor_raise(fi, size);
 	lowered = replace && (loff_t)size < old;
 	spin_unlock(&fi->lock);
 
@@ -878,7 +881,7 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 	bool append = flags & FUSE_DLM_LOCK_APPEND;
 	/* samples taken when a write is sent, see fuse_dlm_grant_size() */
 	bool sent_clean = false;
-	u64 sent_version = 0;
+	struct fuse_size_floor sent_floor = {};
 	bool write_size = mode == FUSE_PAGE_LOCK_WRITE && fc->append_lock &&
 			  !(flags & FUSE_DLM_LOCK_APPEND);
 
@@ -1015,17 +1018,16 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		args.out_args[0].value = &outarg;
 		/*
 		 * For an append, with the inode lock held exclusive, nothing on
-		 * this node dirties a page from here on but a store fault.  An
-		 * ordinary write may not hold the inode lock, so other local
-		 * writes go on; the fi->size_seq sample, with the mapping still
-		 * clean at the reply, is what makes its size safe to apply.
-		 * See fuse_dlm_grant_size().
+		 * this node dirties a page from here on but a store fault, and
+		 * the size its grant carries replaces i_size.  An ordinary
+		 * write may not hold the inode lock, so other local writes go
+		 * on, and its size only raises i_size.  Both sample the size
+		 * floor, to tell a remote truncate from a size that trails the
+		 * writes.  See fuse_dlm_grant_size().
 		 */
 		if (append || write_size) {
-			spin_lock(&fi->lock);
-			sent_version = fi->size_seq;
+			fuse_size_floor_sample(fi, &sent_floor);
 			sent_clean = fuse_mapping_clean(inode->i_mapping);
-			spin_unlock(&fi->lock);
 		}
 		/*
 		 * A write lock request revokes the sattr lock a size fetch or
@@ -1092,7 +1094,7 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		/* Before the grant is recorded, see fuse_dlm_grant_size() */
 		if (write_size)
 			fuse_dlm_grant_size(inode, outarg.lock.size, sent_clean,
-					    &sent_version, gen);
+					    false, &sent_floor, gen);
 
 		/*
 		 * The server granted the lock; record it so
@@ -1119,7 +1121,7 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		/* a raced grant may be dead, and its size with it */
 		if (append && !raced)
 			fuse_dlm_grant_size(inode, outarg.lock.size, sent_clean,
-					    NULL, gen);
+					    true, &sent_floor, gen);
 
 		/*
 		 * The lease part is applied after the grant is recorded, so a
