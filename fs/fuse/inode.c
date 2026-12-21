@@ -667,9 +667,9 @@ bool fuse_size_floor_check(struct inode *inode, loff_t size,
 	struct fuse_inode *fi = get_fuse_inode(inode);
 
 	lockdep_assert_held(&fi->lock);
-	/* An exact size read after every revoke up to the request */
-	if (!grant && (s64)(sent->gen - fi->size_exact_gen) > 0)
-		fi->size_exact_gen = sent->gen;
+	/* An exact reply decides what a lookup left open */
+	if (!grant)
+		clear_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state);
 	if (sent->epoch != fi->size_floor_epoch ||
 	    size >= (grant ? sent->grant_floor : sent->floor))
 		return false;
@@ -691,7 +691,7 @@ void fuse_size_floor_set(struct fuse_inode *fi, loff_t size)
 	fi->size_floor = size;
 	fi->size_grant_floor = size;
 	fi->size_floor_epoch++;
-	fi->size_exact_gen = fi->size_gen;
+	clear_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state);
 	clear_bit(FUSE_I_SHRINK_PENDING, &fi->state);
 }
 
@@ -705,6 +705,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	loff_t oldsize;
 	struct timespec64 old_mtime;
 	loff_t size_seen;
+	loff_t srv_size = attr->size;
 	bool keep_stale = false;
 	bool have_size = !sx || (sx->mask & STATX_SIZE);
 	bool have_mtime = !sx || (sx->mask & STATX_MTIME);
@@ -727,11 +728,11 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	 * or have dirtied a page past the server's size.  The size, read under
 	 * sattr PR (a statx that left the size out of its reply mask, or a
 	 * lite stat answered from the last committed value, has none here),
-	 * raises the floor; whether a smaller one is a remote truncate the
-	 * caller that sampled the floor decides (fuse_size_floor_check()).
+	 * raises the floor below, unless an update since overtook the reply;
+	 * whether a smaller one is a remote truncate the caller that sampled
+	 * the floor decides (fuse_size_floor_check()).
 	 */
 	if (have_size && fuse_size_needs_server(inode)) {
-		fuse_size_floor_raise(fi, attr->size);
 		/*
 		 * A smaller size kept here is either lag or a remote
 		 * truncate.  A reply with no floor sample (a lookup) cannot
@@ -775,6 +776,12 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 		spin_unlock(&fi->lock);
 		return;
 	}
+	/*
+	 * Not before the test above: a reply sent before our own truncate
+	 * (which bumps attr_version) would put the floor back above it.
+	 */
+	if (have_size && fuse_size_needs_server(inode))
+		fuse_size_floor_raise(fi, srv_size);
 
 	old_mtime = inode_get_mtime(inode);
 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
@@ -786,7 +793,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	 */
 	if (keep_stale || test_bit(FUSE_I_SHRINK_PENDING, &fi->state)) {
 		set_mask_bits(&fi->inval_mask, 0, STATX_SIZE);
-		fi->size_exact_gen = fi->size_gen - 1;
+		set_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state);
 	}
 
 	oldsize = inode->i_size;

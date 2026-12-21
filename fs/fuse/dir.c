@@ -1507,17 +1507,6 @@ static int fuse_do_statx(struct inode *inode, struct file *file,
 
 	fuse_statx_to_attr(&outarg.stat, &attr);
 	if (light && !outarg.attr_valid && !outarg.attr_valid_nsec) {
-		/*
-		 * A lite stat answered from the last committed size may lag;
-		 * one below the floor may also be a remote truncate.  Ask for
-		 * the exact size then, which decides.
-		 */
-		if ((sx_mask & STATX_SIZE) && (sx->mask & STATX_SIZE) &&
-		    fuse_size_needs_server(inode) &&
-		    (loff_t)sx->size < sent.floor)
-			return fuse_do_statx(inode, file, stat, sx_mask,
-					     mandatory_sx_mask, srv_size,
-					     false);
 		fuse_statx_light_merge(inode, &attr, sx);
 	} else if (sx->mask & STATX_BASIC_STATS) {
 		fuse_change_attributes(inode, &attr, &outarg.stat,
@@ -1537,7 +1526,9 @@ static int fuse_do_statx(struct inode *inode, struct file *file,
 
 		spin_lock(&fi->lock);
 		fuse_size_floor_check(inode, sx->size, &sent, false);
-		fuse_size_floor_raise(fi, sx->size);
+		/* Not a reply sent before our own truncate */
+		if (sent.epoch == fi->size_floor_epoch)
+			fuse_size_floor_raise(fi, sx->size);
 		spin_unlock(&fi->lock);
 	}
 
@@ -1597,7 +1588,9 @@ static int fuse_do_getattr(struct inode *inode, struct kstat *stat,
 				spin_lock(&fi->lock);
 				fuse_size_floor_check(inode, outarg.attr.size,
 						      &sent, false);
-				fuse_size_floor_raise(fi, outarg.attr.size);
+				if (sent.epoch == fi->size_floor_epoch)
+					fuse_size_floor_raise(fi,
+							      outarg.attr.size);
 				spin_unlock(&fi->lock);
 			}
 			if (stat)
@@ -1760,14 +1753,17 @@ static int fuse_update_get_attr(struct inode *inode, struct file *file,
 		     !(flags & AT_STATX_FORCE_SYNC);
 
 	/*
-	 * A lite stat may be answered from the last committed size, which
-	 * can still show the size from before a remote truncate.  After a
-	 * revoke that may have been one, ask for the exact size once; its
-	 * reply decides (fuse_size_floor_check()).
+	 * A lite stat is answered from the last committed size and only ever
+	 * raises i_size (fuse_statx_light_merge()).  When a reply with no
+	 * floor sample left a smaller size stale, or a shrink is pending, ask
+	 * for the exact size instead; its reply decides
+	 * (fuse_size_floor_check()).  Not after every revoke: under a
+	 * shared-file write elsewhere that would make every stat take sattr
+	 * PR and step the writers down.
 	 */
 	if (light && (request_mask & STATX_SIZE) &&
 	    fuse_size_needs_server(inode) &&
-	    READ_ONCE(fi->size_exact_gen) != smp_load_acquire(&fi->size_gen))
+	    test_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state))
 		light = false;
 
 	/* FUSE only supports basic stats and possibly btime */
