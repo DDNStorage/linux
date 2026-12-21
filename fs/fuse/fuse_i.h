@@ -474,6 +474,13 @@ enum {
 	 * the drop is left to the holder's release, see fuse_wt_inval_pages().
 	 */
 	FUSE_I_WT_INVAL_PENDING,
+	/*
+	 * With the writeback cache: a writeback completed since the last
+	 * flush, so i_blocks may have changed on the server.  Set by
+	 * fuse_writepage_end(), cleared by the flush, which then marks
+	 * STATX_BLOCKS stale.
+	 */
+	FUSE_I_BLOCKS_WRITTEN,
 };
 
 struct fuse_conn;
