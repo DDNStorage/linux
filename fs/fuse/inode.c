@@ -565,10 +565,13 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
  *
  * A remote truncate cannot slip through.  It has to revoke the grant first,
  * and the revoke launders the tail and drops the grant, so by the time the
- * smaller size is reported the last page is uncovered and the server's
- * answer is applied as usual.  A grant the server made but that could not be
- * recorded (FUSE_DLM_GRANT_UNRECORDED) is invisible to the lock tree and
- * falls back to trusting the server, as before.
+ * smaller size is reported the last page is uncovered.  Under dlm the
+ * caller still does not lower i_size from the reply: a shrink is noted
+ * against the size floor (fuse_size_floor_check()) and applied by
+ * fuse_apply_size_shrink().  A grant the
+ * server made but that could not be recorded (FUSE_DLM_GRANT_UNRECORDED) is
+ * invisible to the lock tree and falls back to trusting the server, as
+ * before.
  *
  * Must be called without fi->lock: the lock tree query sleeps.  @size_seen
  * returns the i_size the decision was made on, for the caller to notice an
@@ -641,45 +644,90 @@ static bool fuse_cached_time_wins(const struct timespec64 *cached,
 	return timespec64_compare(cached, &reported) >= 0;
 }
 
+/*
+ * A reply reports the server's size @size for a request sent when the size
+ * floor was @sent.  Under dlm the server's size only goes down through a
+ * truncate, and the floor holds only sizes the server is known to have
+ * reached: an exact size it reported (read under sattr PR), our own data
+ * once a revoke wrote it back, or the size our own truncate set.  The
+ * reply's size was read after the request was sent, so it is below the floor
+ * sampled then only if another node truncated the file meanwhile.  A size
+ * below i_size but not below that floor is the server not having seen yet
+ * what this node and others wrote under their write locks, the normal case
+ * under a shared-file write; it changes nothing.
+ *
+ * Comparing with the floor at the reply instead would take replies that
+ * arrive out of order, or that predate a revoke's writeback, for a truncate.
+ * A floor our own truncate set since the request (size_floor_epoch moved) is
+ * not compared: the reply may show the size from before it.
+ *
+ * A write grant (@grant) is compared with size_grant_floor only: the server
+ * may answer it from a lock cached since the last sattr revoke, whose size
+ * predates sizes other grants, writebacks and attribute replies reported
+ * since.  Every such lock is retired by a sattr revoke, and size_grant_floor
+ * holds only sizes a revoke or our own truncate established.  An attribute
+ * reply read under sattr PR is current, so it is compared with size_floor,
+ * which takes every size the server reported or wrote for us, the grants'
+ * included.  The caller raises the floors.
+ *
+ * Neither the shrink nor the size is applied here: other writers may hold
+ * the inode lock shared, one of them with an extension claimed but not yet
+ * copied.  The shrink is left pending, the size stale, for
+ * fuse_apply_size_shrink().  Returns whether a shrink is pending.  Called
+ * with fi->lock held.
+ */
+bool fuse_size_floor_check(struct inode *inode, loff_t size,
+			   const struct fuse_size_floor *sent, bool grant)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+
+	lockdep_assert_held(&fi->lock);
+	/* An exact size read after every revoke up to the request */
+	if (!grant && (s64)(sent->gen - fi->size_exact_gen) > 0)
+		fi->size_exact_gen = sent->gen;
+	if (sent->epoch != fi->size_floor_epoch ||
+	    size >= (grant ? sent->grant_floor : sent->floor))
+		return false;
+	if (!test_and_set_bit(FUSE_I_SHRINK_PENDING, &fi->state))
+		trace_fuse_isize_change(inode, inode->i_size, size,
+					FUSE_ISIZE_SHRINK_PENDING);
+	set_mask_bits(&fi->inval_mask, 0, STATX_SIZE);
+	return true;
+}
+
+/*
+ * The server's size is exactly @size: our own truncate or an applied shrink
+ * set it.  It may be below the floor, so replies to requests sent before are
+ * no longer compared (size_floor_epoch).  A shrink noted before is settled:
+ * a truncate that lands later shows below the new floor.  Called with
+ * fi->lock held.
+ */
+void fuse_size_floor_set(struct fuse_inode *fi, loff_t size)
+{
+	lockdep_assert_held(&fi->lock);
+	fi->size_floor = size;
+	fi->size_grant_floor = size;
+	fi->size_floor_epoch++;
+	fi->size_exact_gen = fi->size_gen;
+	clear_bit(FUSE_I_SHRINK_PENDING, &fi->state);
+}
+
 static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr,
 				     struct fuse_statx *sx, u64 attr_valid,
 				     u64 attr_version, u64 evict_ctr)
 {
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	struct fuse_inode *fi = get_fuse_inode(inode);
-	struct fuse_range_lock rlock;
-	bool range_locked = false;
 	u32 cache_mask;
 	loff_t oldsize;
 	struct timespec64 old_mtime;
 	loff_t size_seen;
+	bool keep_stale = false;
 	bool have_size = !sx || (sx->mask & STATX_SIZE);
 	bool have_mtime = !sx || (sx->mask & STATX_MTIME);
 	bool have_ctime = !sx || (sx->mask & STATX_CTIME);
 
-	/*
-	 * Applying a size below i_size takes everything above it out of the
-	 * page cache, and under dlm a cached write moves i_size under
-	 * fi->lock alone, so a write landing past the reported size between
-	 * the decision and truncate_pagecache() would have its dirty folios
-	 * dropped.  Hold the IO range lock over that range across the
-	 * truncate, as fuse_wb_truncate_pagecache() does: a write claiming
-	 * past the size waits in fuse_range_lock_mark_locked() until the
-	 * truncate is done, and one already there holds this reply until its
-	 * claim is in i_size, which the size_seen test below notices.  A
-	 * grant a waiting writer records meanwhile covers nothing dirty yet.
-	 *
-	 * Only for a shrink that is going to be applied.  A larger size
-	 * truncates nothing under dlm (see below), and the lock would hold
-	 * every writer past the reported size for the reply.
-	 */
 	cache_mask = fuse_attr_cache_mask(inode, attr, have_size, &size_seen);
-	if (have_size && !(cache_mask & STATX_SIZE) && S_ISREG(inode->i_mode) &&
-	    fc->writeback_cache && (loff_t)attr->size < size_seen) {
-		fuse_range_lock_acquire_locked(fi, &rlock, attr->size, ~0ULL,
-					       FUSE_RANGE_LOCK_WRITE);
-		range_locked = true;
-	}
 
 	spin_lock(&fi->lock);
 	/*
@@ -692,6 +740,29 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	if (have_size && !(cache_mask & STATX_SIZE) &&
 	    inode->i_size != size_seen)
 		cache_mask |= STATX_SIZE;
+	/*
+	 * Under dlm a reply never lowers i_size here: other writers may hold
+	 * the inode lock shared, and one of them may have claimed an extension
+	 * or dirtied a page past the server's size.  The size, read under
+	 * sattr PR (a statx that left the size out of its reply mask, or a
+	 * lite stat answered from the last committed value, has none here),
+	 * raises the floor; whether a smaller one is a remote truncate the
+	 * caller that sampled the floor decides (fuse_size_floor_check()).
+	 */
+	if (have_size && fuse_size_needs_server(inode)) {
+		fuse_size_floor_raise(fi, attr->size);
+		/*
+		 * A smaller size kept here is either lag or a remote
+		 * truncate.  A reply with no floor sample (a lookup) cannot
+		 * tell, so the size stays stale, and the next stat asks for
+		 * the exact one, whose reply decides.
+		 */
+		if (!(cache_mask & STATX_SIZE) &&
+		    (loff_t)attr->size < inode->i_size) {
+			cache_mask |= STATX_SIZE;
+			keep_stale = true;
+		}
+	}
 	if (cache_mask & STATX_SIZE)
 		attr->size = i_size_read(inode);
 
@@ -724,12 +795,21 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	if ((attr_version != 0 && fi->attr_version > attr_version) ||
 	    test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
 		spin_unlock(&fi->lock);
-		goto out;
+		return;
 	}
 
 	old_mtime = inode_get_mtime(inode);
 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
 				      evict_ctr);
+	/*
+	 * The common update marked the size valid: not while a shrink pends,
+	 * nor when a smaller size was kept above.  Have the next stat ask for
+	 * the exact size (see fuse_update_get_attr()).
+	 */
+	if (keep_stale || test_bit(FUSE_I_SHRINK_PENDING, &fi->state)) {
+		set_mask_bits(&fi->inval_mask, 0, STATX_SIZE);
+		fi->size_exact_gen = fi->size_gen - 1;
+	}
 
 	oldsize = inode->i_size;
 	/*
@@ -739,7 +819,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	 * Only update i_size if SIZE was actually returned by the server.
 	 */
 	if (have_size && !(cache_mask & STATX_SIZE)) {
-		fuse_i_size_write(inode, attr->size);
+		i_size_write(inode, attr->size);
 		if (oldsize != attr->size)
 			trace_fuse_isize_change(inode, oldsize, attr->size,
 						FUSE_ISIZE_ATTR);
@@ -765,10 +845,10 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 			 * uptodate folio above the old size is under a grant,
 			 * which a remote write into it revokes first, and a
 			 * local write may be landing past the reported size
-			 * right now.  A smaller one runs under the range lock.
+			 * right now.  A smaller one is not applied here under
+			 * dlm; see fuse_apply_size_shrink().
 			 */
-			if ((loff_t)attr->size < oldsize ||
-			    !fc->writeback_cache)
+			if (!fc->writeback_cache)
 				truncate_pagecache(inode, attr->size);
 			if (!fc->explicit_inval_data)
 				inval = true;
@@ -792,9 +872,6 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 
 	if (IS_ENABLED(CONFIG_FUSE_DAX))
 		fuse_dax_dontcache(inode, attr->flags);
-out:
-	if (range_locked)
-		fuse_range_lock_release(fi, &rlock);
 }
 
 void fuse_change_attributes(struct inode *inode, struct fuse_attr *attr,
@@ -1140,16 +1217,16 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 	 *
 	 * - (0, 0) during a size fetch.  The fetch reads the size after the
 	 *   truncate, or its reply is dropped for the attr_version bump above
-	 *   and it asks again.  A fetch that ends with the size still marked
-	 *   stale records nothing: a write's starts over to ask once more (see
-	 *   fuse_wb_cache_write_iter()), and a read's moves size_gen itself, so
-	 *   writers fetch again (see fuse_read_fetch_size()).
+	 *   and it asks again.
 	 *
 	 * - (-1, 0) during a write lock request, so with no range grant under
 	 *   our sattr lock: the first IO on the inode, or the first after a
-	 *   revoke, our own size fetch's included.  This one is missed.
-	 *   Writes keep the stale i_size until size_gen moves again, as
-	 *   before the size check existed.
+	 *   revoke, our own size fetch's included.  Writes keep the stale
+	 *   i_size until size_gen moves again.
+	 *
+	 * Neither affects whether a smaller size is taken for a truncate: that
+	 * is decided against the size floor (fuse_size_floor_check()), not
+	 * size_gen.
 	 */
 	if (offset <= 0 && len <= 0) {
 		bool own = offset == 0 ? atomic_read(&fi->write_self_fetch) :
@@ -1160,6 +1237,15 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 			fuse_bump_read_size_gen(fi);
 		else
 			fuse_bump_size_gen(fi);
+		/*
+		 * The revoke retires the locks the server may answer a write
+		 * grant from, so every size the server reported or wrote for
+		 * us so far bounds the grants to come.  Not i_size: a write
+		 * claims its extension before it dirties a folio, and nothing
+		 * here waits for it.  The (0, 0) case below does, and raises
+		 * the floors to i_size after its writeback.
+		 */
+		fuse_size_floor_revoke(fi, fi->size_floor);
 	}
 	spin_unlock(&fi->lock);
 
@@ -1307,6 +1393,24 @@ int fuse_reverse_inval_inode(struct fuse_conn *fc, u64 nodeid,
 			if (err)
 				pr_warn_ratelimited("FUSE: inode %llu write-back before invalidate failed: %d\n",
 						    nodeid, err);
+		}
+
+		/*
+		 * A whole-file revoke has written our data back, and the
+		 * server grants the conflicting lock only once it has: every
+		 * byte below i_size is on the server, which raises the size
+		 * floor to i_size.  A truncate that caused the revoke runs
+		 * after this, so it cannot leave a stale i_size above the
+		 * floor (fuse_size_floor_check()).  i_size is exact here: a
+		 * write claims its extension only under its LOCKED range
+		 * lock, and the full-range lock above waited for all of
+		 * them.  If the write-back failed, the server stays below the
+		 * floor and the next reply notes a shrink to its real size.
+		 */
+		if (range_locked && whole_file) {
+			spin_lock(&fi->lock);
+			fuse_size_floor_revoke(fi, i_size_read(inode));
+			spin_unlock(&fi->lock);
 		}
 
 		/*
