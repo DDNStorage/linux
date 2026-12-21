@@ -147,7 +147,6 @@ struct fuse_size_floor {
 	loff_t floor;
 	loff_t grant_floor;
 	u64 epoch;
-	u64 gen;
 };
 
 /** FUSE inode */
@@ -226,14 +225,6 @@ struct fuse_inode {
 	loff_t size_grant_floor;
 	u64 size_floor_epoch;
 
-	/*
-	 * size_gen as of the last exact size: one read under sattr PR, or set
-	 * by our own truncate or an applied shrink.  While size_gen has moved
-	 * past it, a revoke that may be a remote truncate came since, and a
-	 * stat asks for the exact size rather than a lite one; see
-	 * fuse_update_get_attr().
-	 */
-	u64 size_exact_gen;
 
 	/*
 	 * size_gen as of the last size a buffered read fetched from the
@@ -431,6 +422,12 @@ enum {
 	 * only by fuse_apply_size_shrink(), under the exclusive inode lock.
 	 */
 	FUSE_I_SHRINK_PENDING,
+	/*
+	 * A reply with no floor sample (a lookup) showed a size below i_size
+	 * and left it stale, or a shrink is pending: the next stat asks for
+	 * the exact size rather than a lite one, and its reply decides.
+	 */
+	FUSE_I_SIZE_WANT_EXACT,
 	/* Bad inode */
 	FUSE_I_BAD,
 	/* Has btime */
@@ -1466,7 +1463,6 @@ static inline void fuse_size_floor_sample(struct fuse_inode *fi,
 	sent->floor = fi->size_floor;
 	sent->grant_floor = fi->size_grant_floor;
 	sent->epoch = fi->size_floor_epoch;
-	sent->gen = fi->size_gen;
 	spin_unlock(&fi->lock);
 }
 
