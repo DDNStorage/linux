@@ -952,7 +952,7 @@ static int fuse_flush_data(struct file *file, fl_owner_t id)
 	if (noflush)
 		return 0;
 	if (fm->fc->no_flush)
-		goto inval_attr_out;
+		goto inval_blocks;
 
 	memset(&inarg, 0, sizeof(inarg));
 	inarg.fh = ff->fh;
@@ -970,12 +970,14 @@ static int fuse_flush_data(struct file *file, fl_owner_t id)
 		err = 0;
 	}
 
-inval_attr_out:
+inval_blocks:
 	/*
-	 * In memory i_blocks is not maintained by fuse, if writeback cache is
-	 * enabled, i_blocks from cached attr may not be accurate.
+	 * In memory i_blocks is not maintained by fuse, so with the writeback
+	 * cache the cached value is stale after a writeback.  A close with no
+	 * writeback since the last one leaves it alone.
 	 */
-	if (!err && fm->fc->writeback_cache)
+	if (!err && test_and_clear_bit(FUSE_I_BLOCKS_WRITTEN,
+				       &get_fuse_inode(inode)->state))
 		fuse_invalidate_attr_mask(inode, STATX_BLOCKS);
 	return err;
 }
@@ -4611,6 +4613,14 @@ static void fuse_writepage_end(struct fuse_mount *fm, struct fuse_args *args,
 	 */
 	if (!fc->writeback_cache)
 		fuse_invalidate_attr_mask(inode, FUSE_STATX_MODIFY);
+	else
+		/*
+		 * i_blocks is stale now, but leave it to the flush to say so:
+		 * marked here, every stat of a file that is being written
+		 * would go to the server.  Set before
+		 * fuse_writepage_finish() wakes the flush waiting for us.
+		 */
+		set_bit(FUSE_I_BLOCKS_WRITTEN, &fi->state);
 	spin_lock(&fi->lock);
 	/* The server has these bytes now; see fuse_size_floor_check() */
 	if (!error && wpa->ia.write.out.size)
