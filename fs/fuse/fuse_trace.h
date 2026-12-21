@@ -230,7 +230,9 @@ TRACE_EVENT(fuse_writepage_nomem,
 	EM( FUSE_ISIZE_WRITE_RETRACT,	"write_retract")\
 	EM( FUSE_ISIZE_ATTR,		"attr")		\
 	EM( FUSE_ISIZE_STAT_REPLY,	"stat_reply")	\
-	EMe(FUSE_ISIZE_STAT_RAISE,	"stat_raise")
+	EM( FUSE_ISIZE_STAT_RAISE,	"stat_raise")	\
+	EM( FUSE_ISIZE_SHRINK_PENDING,	"shrink_pending") \
+	EMe(FUSE_ISIZE_SHRINK,		"shrink")
 
 #undef EM
 #undef EMe
