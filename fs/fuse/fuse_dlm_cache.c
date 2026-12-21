@@ -769,8 +769,17 @@ static void fuse_dlm_grant_size(struct inode *inode, u64 size,
 		i_size_write(inode, size);
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
 	}
-	fuse_size_floor_check(inode, size, sent, true);
-	fuse_size_floor_raise(fi, size);
+	/*
+	 * An append's grant is exact (the server holds sattr PW until the
+	 * reply), and replace has made it i_size: that settles any shrink.
+	 */
+	if (replace) {
+		fuse_size_floor_set(fi, size);
+	} else {
+		fuse_size_floor_check(inode, size, sent, true);
+		if (sent->epoch == fi->size_floor_epoch)
+			fuse_size_floor_raise(fi, size);
+	}
 	lowered = replace && (loff_t)size < old;
 	spin_unlock(&fi->lock);
 
