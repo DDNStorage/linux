@@ -1437,7 +1437,7 @@ static void fuse_statx_raise_size(struct inode *inode, struct fuse_attr *attr,
 	spin_lock(&fi->lock);
 	if ((loff_t) size > inode->i_size && fuse_size_raise_ok(fi, size_gen)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-		fuse_i_size_write(inode, size);
+		i_size_write(inode, size);
 		attr->size = size;
 	}
 	spin_unlock(&fi->lock);
@@ -1464,6 +1464,7 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 	u64 attr_version = fuse_get_attr_version(fm->fc);
 	/* Ordered before the request; see fuse_size_raise_ok() */
 	u64 size_gen = smp_load_acquire(&get_fuse_inode(inode)->size_gen);
+	struct fuse_size_floor sent;
 	FUSE_ARGS(args);
 
 	/*
@@ -1487,6 +1488,7 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 	 */
 	inarg.sx_flags = light ? FUSE_STATX_LIGHT : 0;
 	inarg.sx_mask = sx_mask;
+	fuse_size_floor_sample(get_fuse_inode(inode), &sent);
 	args.opcode = FUSE_STATX;
 	args.nodeid = get_node_id(inode);
 	args.in_numargs = 1;
@@ -1528,12 +1530,38 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 
 	fuse_statx_to_attr(&outarg.stat, &attr);
 	if (light && !outarg.attr_valid && !outarg.attr_valid_nsec) {
+		/*
+		 * A lite stat answered from the last committed size may lag;
+		 * one below the floor may also be a remote truncate.  Ask for
+		 * the exact size then, which decides.
+		 */
+		if ((sx_mask & STATX_SIZE) && (sx->mask & STATX_SIZE) &&
+		    fuse_size_needs_server(inode) &&
+		    (loff_t)sx->size < sent.floor)
+			return fuse_do_statx(idmap, inode, file, stat,
+					     sx_mask, mandatory_sx_mask,
+					     srv_size, false);
 		fuse_statx_light_merge(inode, &attr, sx);
 	} else if (sx->mask & STATX_BASIC_STATS) {
 		fuse_change_attributes(inode, &attr, &outarg.stat,
 				       ATTR_TIMEOUT(&outarg), attr_version);
 		if ((sx->mask & STATX_SIZE) && fuse_size_needs_server(inode))
 			fuse_statx_raise_size(inode, &attr, sx->size, size_gen);
+	}
+	/*
+	 * Only a size we asked for and the server read exactly: a lite stat
+	 * merged above may report the last committed size, below sizes seen
+	 * before.
+	 */
+	if ((sx_mask & STATX_SIZE) && (sx->mask & STATX_SIZE) &&
+	    !(light && !outarg.attr_valid && !outarg.attr_valid_nsec) &&
+	    fuse_size_needs_server(inode)) {
+		struct fuse_inode *fi = get_fuse_inode(inode);
+
+		spin_lock(&fi->lock);
+		fuse_size_floor_check(inode, sx->size, &sent, false);
+		fuse_size_floor_raise(fi, sx->size);
+		spin_unlock(&fi->lock);
 	}
 
 	if (stat) {
@@ -1557,10 +1585,12 @@ static int fuse_do_getattr(struct mnt_idmap *idmap, struct inode *inode,
 	struct fuse_getattr_in inarg;
 	struct fuse_attr_out outarg;
 	struct fuse_mount *fm = get_fuse_mount(inode);
+	struct fuse_size_floor sent;
 	FUSE_ARGS(args);
 	u64 attr_version;
 
 	attr_version = fuse_get_attr_version(fm->fc);
+	fuse_size_floor_sample(get_fuse_inode(inode), &sent);
 
 	memset(&inarg, 0, sizeof(inarg));
 	memset(&outarg, 0, sizeof(outarg));
@@ -1585,6 +1615,15 @@ static int fuse_do_getattr(struct mnt_idmap *idmap, struct inode *inode,
 			fuse_change_attributes(inode, &outarg.attr, NULL,
 					       ATTR_TIMEOUT(&outarg),
 					       attr_version);
+			if (fuse_size_needs_server(inode)) {
+				struct fuse_inode *fi = get_fuse_inode(inode);
+
+				spin_lock(&fi->lock);
+				fuse_size_floor_check(inode, outarg.attr.size,
+						      &sent, false);
+				fuse_size_floor_raise(fi, outarg.attr.size);
+				spin_unlock(&fi->lock);
+			}
 			if (stat)
 				err = fuse_fillattr(idmap, inode, &outarg.attr,
 						    stat);
@@ -1746,6 +1785,17 @@ static int fuse_update_get_attr(struct mnt_idmap *idmap, struct inode *inode,
 	bool light = stat && fc->writeback_cache && S_ISREG(inode->i_mode) &&
 		     !(flags & AT_STATX_FORCE_SYNC);
 
+	/*
+	 * A lite stat may be answered from the last committed size, which
+	 * can still show the size from before a remote truncate.  After a
+	 * revoke that may have been one, ask for the exact size once; its
+	 * reply decides (fuse_size_floor_check()).
+	 */
+	if (light && (request_mask & STATX_SIZE) &&
+	    fuse_size_needs_server(inode) &&
+	    READ_ONCE(fi->size_exact_gen) != smp_load_acquire(&fi->size_gen))
+		light = false;
+
 	/* FUSE only supports basic stats and possibly btime */
 	sx_mask &= STATX_BASIC_STATS | STATX_BTIME;
 retry:
@@ -1848,11 +1898,126 @@ int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 	spin_lock(&fi->lock);
 	if (size > inode->i_size && fuse_size_raise_ok(fi, size_gen)) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-		fuse_i_size_write(inode, size);
+		i_size_write(inode, size);
 	}
 	spin_unlock(&fi->lock);
 
 	return 0;
+}
+
+/*
+ * Apply a shrink that fuse_size_floor_check() left pending, the way a local
+ * truncate does, with the inode lock held exclusive: no write() and no
+ * truncate runs.  Write back first, so every local write, including one made
+ * after the remote truncate below a stale i_size, is on the server.  A
+ * writeback error stays for fsync() and close() to report, as in
+ * fuse_do_setattr(), and does not stop the shrink: the data it lost is not on
+ * the server either.  A failure to start the writeback does: the folios are
+ * still dirty.
+ *
+ * Then read the size under the server's sattr PR, which makes other nodes
+ * flush too, holding nothing else: the fetch revokes our own sattr lock, and
+ * the revoke waits for the range locks of readers, which take the
+ * invalidate lock in readahead and faults.  The size read is the server's,
+ * after our writeback, whatever revoke lands meanwhile; a truncate after it
+ * shows below the floor this sets and is noted again.
+ *
+ * i_size is lowered and the page cache cut under the full-range IO range
+ * lock and then the invalidate lock, the order readers take them in.  A
+ * store to a folio already mapped can still dirty one before that:
+ * fuse_page_mkwrite() takes neither the inode nor the invalidate lock, as
+ * during a local truncate.  Called with the inode lock held exclusive.
+ */
+static int fuse_apply_size_shrink_locked(struct inode *inode,
+					 struct file *file)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	bool range_locked = fc->writeback_cache && fc->dlm;
+	struct fuse_range_lock rlock;
+	bool lowered = false;
+	loff_t size = -1, old;
+	int err;
+
+	if (!test_bit(FUSE_I_SHRINK_PENDING, &fi->state))
+		return 0;
+	err = filemap_fdatawrite(mapping);
+	if (err)
+		return err;
+	filemap_fdatawait_keep_errors(mapping);
+
+	err = fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL,
+				   STATX_SIZE, AT_STATX_FORCE_SYNC, &size);
+	if (err)
+		return err;
+	if (size < 0)
+		return -EIO;
+
+	if (range_locked)
+		fuse_range_lock_acquire_locked(fi, &rlock, 0, ~0ULL,
+					       FUSE_RANGE_LOCK_WRITE);
+	filemap_invalidate_lock(mapping);
+	spin_lock(&fi->lock);
+	old = inode->i_size;
+	if (size != old) {
+		fi->attr_version = atomic64_inc_return(&fc->attr_version);
+		i_size_write(inode, size);
+		lowered = size < old;
+	}
+	fuse_size_floor_set(fi, size);
+	set_mask_bits(&fi->inval_mask, STATX_SIZE, 0);
+	spin_unlock(&fi->lock);
+	if (lowered)
+		truncate_pagecache(inode, size);
+	filemap_invalidate_unlock(mapping);
+	if (range_locked)
+		fuse_range_lock_release(fi, &rlock);
+	return 0;
+}
+
+/*
+ * Apply a pending shrink; see fuse_apply_size_shrink_locked().  With
+ * @nowait (IOCB_NOWAIT) a pending shrink returns -EAGAIN instead of waiting
+ * for the inode lock, the writeback and the server.  Called without the
+ * inode lock.
+ */
+int fuse_apply_size_shrink(struct inode *inode, struct file *file,
+			   bool nowait)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	int err;
+
+	if (!test_bit(FUSE_I_SHRINK_PENDING, &fi->state))
+		return 0;
+	if (nowait)
+		return -EAGAIN;
+	inode_lock(inode);
+	err = fuse_apply_size_shrink_locked(inode, file);
+	inode_unlock(inode);
+	return err;
+}
+
+/*
+ * ->getattr() may be called with the inode lock already held: knfsd holds
+ * it across setattr, create, link and rename and asks for the attributes in
+ * between.  So only try it; @busy tells the caller it was taken.
+ */
+static int fuse_getattr_apply_shrink(struct inode *inode, bool *busy)
+{
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	int err;
+
+	*busy = false;
+	if (!test_bit(FUSE_I_SHRINK_PENDING, &fi->state))
+		return 0;
+	if (!inode_trylock(inode)) {
+		*busy = true;
+		return 0;
+	}
+	err = fuse_apply_size_shrink_locked(inode, NULL);
+	inode_unlock(inode);
+	return err;
 }
 
 int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
@@ -2477,7 +2642,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			if (fc->dlm && fc->writeback_cache)
 				fuse_dlm_cache_release_locks(fi);
 			spin_lock(&fi->lock);
-			fuse_i_size_write(inode, 0);
+			i_size_write(inode, 0);
 			spin_unlock(&fi->lock);
 			truncate_pagecache(inode, 0);
 			if (range_locked)
@@ -2618,7 +2783,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	oldsize = inode->i_size;
 	/* see the comment in fuse_change_attributes() */
 	if (!is_wb || is_truncate)
-		fuse_i_size_write(inode, outarg.attr.size);
+		i_size_write(inode, outarg.attr.size);
 
 	spin_unlock(&fi->lock);
 
@@ -2647,8 +2812,14 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	}
 
 	if (is_truncate) {
+		/*
+		 * Our own truncate set the server's size: the floor is that
+		 * size now, also when it is lower.  A remote truncate after
+		 * ours shows below it.
+		 */
 		spin_lock(&fi->lock);
 		fuse_bump_size_gen(fi);
+		fuse_size_floor_set(fi, outarg.attr.size);
 		spin_unlock(&fi->lock);
 	}
 	clear_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
@@ -2758,6 +2929,37 @@ static int fuse_getattr(struct mnt_idmap *idmap,
 			return fuse_inode_dev(inode, &stat->dev);
 		}
 		return -EACCES;
+	}
+
+	/*
+	 * A smaller size that may be a remote truncate is applied before the
+	 * stat, and again when this stat's own reply is the one that shows
+	 * it (the reply itself never lowers i_size, so it reports the old
+	 * size): then apply it and ask once more.  When the inode lock is
+	 * taken, report the server's size and leave i_size to the next read
+	 * or write.
+	 */
+	if ((request_mask & FUSE_SATTR_STATX_MASK) &&
+	    !(flags & AT_STATX_DONT_SYNC)) {
+		struct fuse_inode *fi = get_fuse_inode(inode);
+		loff_t srv_size = -1;
+		bool busy;
+		int err = fuse_getattr_apply_shrink(inode, &busy);
+
+		if (err)
+			return err;
+		err = fuse_update_get_attr(idmap, inode, NULL, stat,
+					   request_mask, flags, &srv_size);
+		if (err || !test_bit(FUSE_I_SHRINK_PENDING, &fi->state))
+			return err;
+		err = fuse_getattr_apply_shrink(inode, &busy);
+		if (err)
+			return err;
+		if (busy) {
+			if (srv_size >= 0 && srv_size < stat->size)
+				stat->size = srv_size;
+			return 0;
+		}
 	}
 
 	return fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags,

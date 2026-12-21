@@ -140,6 +140,16 @@ struct dlm_locked_area
 /* Under this size a record is not worth a write of its own */
 #define FUSE_WRITE_STREAM_MIN		(64 * 1024)
 
+/*
+ * The size floors as a request was sent; see fuse_size_floor_check().
+ */
+struct fuse_size_floor {
+	loff_t floor;
+	loff_t grant_floor;
+	u64 epoch;
+	u64 gen;
+};
+
 /** FUSE inode */
 struct fuse_inode {
 	/** Inode data */
@@ -203,13 +213,27 @@ struct fuse_inode {
 	u64 write_size_gen;
 
 	/*
-	 * Moved by every change of i_size, under fi->lock, through
-	 * fuse_i_size_write().  Unlike attr_version, which every attribute
-	 * update moves and which drops replies overtaken by it, it tells only
-	 * whether i_size changed, also when it changed back to the same value.
-	 * See fuse_dlm_grant_size().
+	 * Sizes the server is known to have reached, under dlm.  Without a
+	 * truncate the server's size never goes back below them.
+	 * size_floor takes every size the server reported or wrote for us;
+	 * size_grant_floor only those established by a sattr revoke or our
+	 * own truncate, which a write grant's size cannot be below.
+	 * size_floor_epoch moves when our own truncate or an applied shrink
+	 * sets both, possibly lower.  Under fi->lock; see
+	 * fuse_size_floor_check().
 	 */
-	u64 size_seq;
+	loff_t size_floor;
+	loff_t size_grant_floor;
+	u64 size_floor_epoch;
+
+	/*
+	 * size_gen as of the last exact size: one read under sattr PR, or set
+	 * by our own truncate or an applied shrink.  While size_gen has moved
+	 * past it, a revoke that may be a remote truncate came since, and a
+	 * stat asks for the exact size rather than a lite one; see
+	 * fuse_update_get_attr().
+	 */
+	u64 size_exact_gen;
 
 	/*
 	 * size_gen as of the last size a buffered read fetched from the
@@ -401,6 +425,12 @@ enum {
 	FUSE_I_INIT_RDPLUS,
 	/** An operation changing file size is in progress  */
 	FUSE_I_SIZE_UNSTABLE,
+	/*
+	 * Another node truncated the file: a reply showed the server's size
+	 * below the size floor (fuse_size_floor_check()).  i_size is lowered
+	 * only by fuse_apply_size_shrink(), under the exclusive inode lock.
+	 */
+	FUSE_I_SHRINK_PENDING,
 	/* Bad inode */
 	FUSE_I_BAD,
 	/* Has btime */
@@ -1423,20 +1453,42 @@ static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
 	return atomic64_read(&fc->attr_version);
 }
 
-/* i_size_write() for a fuse inode: also moves fi->size_seq */
-static inline void fuse_i_size_write(struct inode *inode, loff_t size)
-{
-	struct fuse_inode *fi = get_fuse_inode(inode);
-
-	WRITE_ONCE(fi->size_seq, fi->size_seq + 1);
-	i_size_write(inode, size);
-}
-
 static inline void fuse_bump_size_gen(struct fuse_inode *fi)
 {
 	lockdep_assert_held(&fi->lock);
 	/* Pairs with smp_load_acquire() in fuse_cache_write_iter(). */
 	smp_store_release(&fi->size_gen, fi->size_gen + 1);
+}
+
+/* Sample the size floor before sending a request that reports the size */
+static inline void fuse_size_floor_sample(struct fuse_inode *fi,
+					  struct fuse_size_floor *sent)
+{
+	spin_lock(&fi->lock);
+	sent->floor = fi->size_floor;
+	sent->grant_floor = fi->size_grant_floor;
+	sent->epoch = fi->size_floor_epoch;
+	sent->gen = fi->size_gen;
+	spin_unlock(&fi->lock);
+}
+
+/* A size the server reported or wrote for us.  Called with fi->lock held */
+static inline void fuse_size_floor_raise(struct fuse_inode *fi, loff_t size)
+{
+	lockdep_assert_held(&fi->lock);
+	if (size > fi->size_floor)
+		fi->size_floor = size;
+}
+
+/*
+ * A size the server had when it revoked our sattr lock, which also retires
+ * the locks it may answer a write grant from.  Called with fi->lock held.
+ */
+static inline void fuse_size_floor_revoke(struct fuse_inode *fi, loff_t size)
+{
+	fuse_size_floor_raise(fi, size);
+	if (size > fi->size_grant_floor)
+		fi->size_grant_floor = size;
 }
 
 static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)
@@ -1812,6 +1864,11 @@ int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask);
 void fuse_truncate_server_times(struct inode *inode, struct file *file);
 int fuse_update_attributes_sync(struct inode *inode, struct file *file,
 				u32 mask);
+bool fuse_size_floor_check(struct inode *inode, loff_t size,
+			   const struct fuse_size_floor *sent, bool grant);
+void fuse_size_floor_set(struct fuse_inode *fi, loff_t size);
+int fuse_apply_size_shrink(struct inode *inode, struct file *file,
+			   bool nowait);
 
 /* The attributes the server reads under the sattr lock */
 #define FUSE_SATTR_STATX_MASK \
