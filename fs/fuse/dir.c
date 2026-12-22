@@ -1473,6 +1473,22 @@ static void fuse_statx_raise_size(struct inode *inode, struct fuse_attr *attr,
 }
 
 /*
+ * Whether a server size @size below i_size is lag and not a remote truncate:
+ * our write grant covers the last page.  A remote truncate revokes the grant
+ * before it proceeds, so none has run while it stands, but the server may
+ * answer from a lock it cached before our own writeback raised the size.  The
+ * same test as in fuse_attr_cache_mask().  Sleeps, call without fi->lock.
+ */
+static bool fuse_size_lags_grant(struct inode *inode, loff_t size)
+{
+	loff_t isize = i_size_read(inode);
+
+	return size < isize &&
+	       fuse_dlm_lock_is_held(get_fuse_inode(inode), isize - 1, 1,
+				     FUSE_PAGE_LOCK_WRITE);
+}
+
+/*
  * @param sx_mask request mask send to to fuse-server
  * @param mandatory_sx_mask subset of (or complete) sx_mask that the server
  * has to fulfill
@@ -1575,9 +1591,11 @@ static int fuse_do_statx(struct mnt_idmap *idmap, struct inode *inode,
 	    !(light && !outarg.attr_valid && !outarg.attr_valid_nsec) &&
 	    fuse_size_needs_server(inode)) {
 		struct fuse_inode *fi = get_fuse_inode(inode);
+		bool lags = fuse_size_lags_grant(inode, sx->size);
 
 		spin_lock(&fi->lock);
-		fuse_size_floor_check(inode, sx->size, &sent, false);
+		if (!lags)
+			fuse_size_floor_check(inode, sx->size, &sent, false);
 		/* Not a reply sent before our own truncate */
 		if (sent.epoch == fi->size_floor_epoch)
 			fuse_size_floor_raise(fi, sx->size);
