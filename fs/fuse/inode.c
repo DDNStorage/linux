@@ -683,9 +683,12 @@ static bool fuse_cached_time_wins(struct fuse_conn *fc,
  * predates sizes other grants, writebacks and attribute replies reported
  * since.  Every such lock is retired by a sattr revoke, and size_grant_floor
  * holds only sizes a revoke or our own truncate established.  An attribute
- * reply read under sattr PR is current, so it is compared with size_floor,
- * which takes every size the server reported or wrote for us, the grants'
- * included.  The caller raises the floors.
+ * reply is compared with size_floor, which takes every size the server
+ * reported or wrote for us, the grants' included.  It is current only while
+ * this node holds no write grant on the last page: under one the server may
+ * answer from a lock it cached before our own writeback, so the caller does
+ * not compare such a reply (fuse_size_lags_grant()).  The caller raises the
+ * floors.
  *
  * Neither the shrink nor the size is applied here: other writers may hold
  * the inode lock shared, one of them with an extension claimed but not yet
