@@ -3434,10 +3434,18 @@ placed:
 			 * the server through ->write_inode() once the stamp
 			 * has dirtied the inode.
 			 */
+			spin_lock(&fi->lock);
+			fuse_size_floor_push(fi, 0);
+			spin_unlock(&fi->lock);
 			written = fuse_perform_write(iocb, from,
 						     FUSE_WRITE_CACHE);
-			if (written > 0)
+			if (written > 0) {
+				/* again: a revoke may have cleared it meanwhile */
+				spin_lock(&fi->lock);
+				fuse_size_floor_push(fi, iocb->ki_pos);
+				spin_unlock(&fi->lock);
 				fuse_cached_write_update_time(inode);
+			}
 		} else {
 			written = generic_perform_write(iocb, from);
 			if (written > 0)
@@ -4418,8 +4426,8 @@ static void fuse_writepage_end(struct fuse_mount *fm, struct fuse_args *args,
 	spin_lock(&fi->lock);
 	/* The server has these bytes now; see fuse_size_floor_check() */
 	if (!error && wpa->ia.write.out.size)
-		fuse_size_floor_raise(fi, wpa->ia.write.in.offset +
-					  wpa->ia.write.out.size);
+		fuse_size_floor_push(fi, wpa->ia.write.in.offset +
+					 wpa->ia.write.out.size);
 	if (!RB_EMPTY_NODE(&wpa->writepages_entry))
 		rb_erase(&wpa->writepages_entry, &fi->writepages);
 	fi->writectr--;
