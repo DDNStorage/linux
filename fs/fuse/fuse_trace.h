@@ -665,6 +665,43 @@ TRACE_EVENT(fuse_readfolio_reply,
 		  __entry->len, __entry->res, __entry->i_size)
 );
 
+TRACE_EVENT(fuse_fault_window,
+	TP_PROTO(struct inode *inode, pgoff_t index, pgoff_t base,
+		 unsigned int nr, unsigned int ramp, int reason),
+
+	TP_ARGS(inode, index, base, nr, ramp, reason),
+
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(pgoff_t,	index)
+		__field(pgoff_t,	base)
+		__field(unsigned int,	nr)
+		__field(unsigned int,	ramp)
+		__field(int,		reason)
+	),
+
+	TP_fast_assign(
+		__entry->connection	=	get_fuse_conn(inode)->dev;
+		__entry->nodeid		=	get_fuse_inode(inode)->nodeid;
+		__entry->index		=	index;
+		__entry->base		=	base;
+		__entry->nr		=	nr;
+		__entry->ramp		=	ramp;
+		__entry->reason		=	reason;
+	),
+
+	TP_printk("connection %u nodeid %llu index %lu base %lu nr %u ramp %u %s",
+		  __entry->connection, __entry->nodeid, __entry->index,
+		  __entry->base, __entry->nr, __entry->ramp,
+		  __print_symbolic(__entry->reason,
+				   { FUSE_FAULT_WIN_CENTRED, "centred" },
+				   { FUSE_FAULT_WIN_FORWARD, "forward" },
+				   { FUSE_FAULT_WIN_SEQ_ADVICE, "seq_advice" },
+				   { FUSE_FAULT_WIN_ALLOC_FALLBACK,
+				     "alloc_fallback" }))
+);
+
 #endif /* _TRACE_FUSE_H */
 
 #undef TRACE_INCLUDE_PATH
