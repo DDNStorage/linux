@@ -2398,6 +2398,7 @@ static ssize_t fuse_cache_wr_append_through(struct kiocb *iocb,
 {
 	struct file *file = iocb->ki_filp;
 	struct address_space *mapping = file->f_mapping;
+	struct fuse_inode *fi = get_fuse_inode(mapping->host);
 	loff_t pos = iocb->ki_pos;
 	ssize_t written;
 	int err;
@@ -2413,9 +2414,17 @@ static ssize_t fuse_cache_wr_append_through(struct kiocb *iocb,
 	if (err)
 		return err;
 
+	spin_lock(&fi->lock);
+	fuse_size_floor_push(fi, 0);
+	spin_unlock(&fi->lock);
 	written = fuse_perform_write(iocb, from, FUSE_WRITE_CACHE);
-	if (written > 0)
+	if (written > 0) {
+		/* again: a revoke may have cleared it meanwhile */
+		spin_lock(&fi->lock);
+		fuse_size_floor_push(fi, iocb->ki_pos);
+		spin_unlock(&fi->lock);
 		fuse_cached_write_update_time(mapping->host);
+	}
 	return written;
 }
 
@@ -3273,8 +3282,8 @@ static void fuse_writepage_end(struct fuse_mount *fm, struct fuse_args *args,
 	spin_lock(&fi->lock);
 	/* The server has these bytes now; see fuse_size_floor_check() */
 	if (!error && wpa->ia.write.out.size)
-		fuse_size_floor_raise(fi, wpa->ia.write.in.offset +
-					  wpa->ia.write.out.size);
+		fuse_size_floor_push(fi, wpa->ia.write.in.offset +
+					 wpa->ia.write.out.size);
 	fi->writectr--;
 	fuse_writepage_finish(fm, wpa);
 	spin_unlock(&fi->lock);
