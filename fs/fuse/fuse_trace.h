@@ -232,7 +232,8 @@ TRACE_EVENT(fuse_writepage_nomem,
 	EM( FUSE_ISIZE_STAT_REPLY,	"stat_reply")	\
 	EM( FUSE_ISIZE_STAT_RAISE,	"stat_raise")	\
 	EM( FUSE_ISIZE_SHRINK_PENDING,	"shrink_pending") \
-	EMe(FUSE_ISIZE_SHRINK,		"shrink")
+	EM( FUSE_ISIZE_SHRINK,		"shrink")	\
+	EMe(FUSE_ISIZE_LAG,		"lag")
 
 #undef EM
 #undef EMe
@@ -247,6 +248,8 @@ FUSE_ISIZE_REASONS
 /*
  * Under DLM i_size is this node's view only; recording every change with its
  * reason is what lets a lost update be tied to the local EOF at writeback.
+ * "lag" changes nothing: it records a server size below one the server had
+ * reached, taken for a stale answer and not for a remote truncate.
  */
 TRACE_EVENT(fuse_isize_change,
 	TP_PROTO(struct inode *inode, loff_t old_size, loff_t new_size,
