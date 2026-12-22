@@ -312,6 +312,7 @@ static void fuse_change_attributes_common_sx(struct inode *inode,
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	struct fuse_inode *fi = get_fuse_inode(inode);
 	u32 returned_attrs = sx->mask & STATX_BASIC_STATS;
+	u32 missing;
 
 	lockdep_assert_held(&fi->lock);
 
@@ -322,20 +323,22 @@ static void fuse_change_attributes_common_sx(struct inode *inode,
 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
 
 	/*
-	 * Only update i_time if we got all the attributes we care about.
+	 * cache_mask attributes are managed locally and their values from the
+	 * server are ignored, so only the others count as missing.
 	 *
-	 * With writeback_cache (cache_mask set): cache_mask attributes are
-	 * managed locally and their values from the server are ignored.
-	 * So we only need all the OTHER attributes (non-cache_mask).
+	 * A reply with all of them renews i_time.  So does a partial one once
+	 * i_time has expired: everything it left out is out of date already and
+	 * is marked so in inval_mask, which fuse_update_get_attr() tests before
+	 * i_time.  Without that a caller that asks for part of the attributes,
+	 * such as a buffered write that refreshes the mode, would send its
+	 * request again every time.  Before i_time has expired a partial reply
+	 * leaves it alone, as the attributes it left out are still good until
+	 * then.
 	 */
-	if (cache_mask) {
-		/* writeback_cache: ignore cache_mask attrs, check everything else */
-		if ((returned_attrs | cache_mask) == STATX_BASIC_STATS)
-			fi->i_time = attr_valid;
-	} else {
-		/* no writeback_cache: need all basic stats */
-		if (returned_attrs == STATX_BASIC_STATS)
-			fi->i_time = attr_valid;
+	missing = STATX_BASIC_STATS & ~(returned_attrs | cache_mask);
+	if (!missing || time_before64(fi->i_time, get_jiffies_64())) {
+		set_mask_bits(&fi->inval_mask, 0, missing);
+		fi->i_time = attr_valid;
 	}
 
 	/*
