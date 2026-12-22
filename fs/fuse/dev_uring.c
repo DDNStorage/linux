@@ -10,6 +10,7 @@
 #include "fuse_trace.h"
 
 #include <linux/fs.h>
+#include <linux/hash.h>
 #include <linux/io_uring/cmd.h>
 #include <linux/page-flags.h>
 #include <linux/task_work.h>
@@ -47,14 +48,14 @@ static inline void io_uring_cmd_private_sz_check(size_t cmd_sz)
 /*
  * Send each foreground request to the least loaded io-uring queue of the
  * submitting CPU's NUMA node, by bytes in flight, instead of the queue the
- * CPU maps to. Background requests keep the CPU-to-queue map, see
- * fuse_uring_select_queue(). On by default; queue_balance=0 restores the map
- * for all requests.
+ * CPU maps to. Background requests keep the map while they are for one file,
+ * and spread otherwise, see fuse_uring_select_background(). On by default;
+ * queue_balance=0 restores the map for all requests.
  */
 static bool __read_mostly queue_balance = true;
 module_param(queue_balance, bool, 0644);
 MODULE_PARM_DESC(queue_balance,
-		 "Pick the least loaded NUMA-local io-uring queue for each foreground request (default on)");
+		 "Pick io-uring queues of the NUMA node by load instead of by CPU (default on)");
 
 /* Fixed cost of a request on top of its bytes, about one page copy */
 #define FUSE_URING_REQ_LOAD 4096
@@ -65,6 +66,12 @@ MODULE_PARM_DESC(queue_balance,
  * requests keep their locality and large requests still spread.
  */
 #define FUSE_URING_OWN_LOAD_MAX (FUSE_URING_REQ_LOAD * FUSE_URING_Q_THRESHOLD)
+
+/* Queues for the background requests of one file when there are many files */
+#define FUSE_URING_BG_FILE_QUEUES 2
+
+/* How long after a change of file background requests count as for many files */
+#define FUSE_URING_BG_SWITCH_WINDOW (HZ / 10)
 
 static void fuse_uring_charge(struct fuse_ring_queue *queue,
 			      struct fuse_req *req)
@@ -2049,8 +2056,72 @@ fuse_uring_select_balanced(struct fuse_ring *ring, unsigned int cpu)
 	return best ? best : own;
 }
 
+/*
+ * Whether background requests on this NUMA node are for many files: the file
+ * changed within FUSE_URING_BG_SWITCH_WINDOW.  A hint, updated without a lock.
+ */
+static bool fuse_uring_bg_many_files(struct fuse_queue_map *map, u64 nodeid)
+{
+	if (READ_ONCE(map->bg_nodeid) != nodeid) {
+		WRITE_ONCE(map->bg_nodeid, nodeid);
+		WRITE_ONCE(map->bg_switched, jiffies);
+		return true;
+	}
+	return time_before(jiffies, READ_ONCE(map->bg_switched) +
+				    FUSE_URING_BG_SWITCH_WINDOW);
+}
+
+/*
+ * One flusher submits nearly all writeback of a node.  Mapped by its CPU, it
+ * all goes to one queue at a time, and one server thread limits the writeback
+ * of every file.  Spread, the writeback of a single shared file keeps several
+ * server threads busy, and the synchronous requests of the node's tasks (DLM
+ * locks, page reads of partial writes) wait behind it.
+ *
+ * So only spread when there are many files: a request then goes to the less
+ * loaded of the FUSE_URING_BG_FILE_QUEUES queues of the CPU's NUMA node that a
+ * hash of the file's @nodeid selects, the CPU's own queue left out.  Returns
+ * NULL to keep the CPU-to-queue map.
+ */
+static struct fuse_ring_queue *
+fuse_uring_select_background(struct fuse_ring *ring, unsigned int cpu,
+			     u64 nodeid)
+{
+	struct fuse_ring_queue *own, *queue, *best = NULL;
+	unsigned long load, best_load = ULONG_MAX;
+	int node = cpu_to_node(cpu);
+	unsigned int qid, nr, first, pos = 0;
+
+	if (node >= ring->nr_numa_nodes)
+		return NULL;
+
+	own = READ_ONCE(ring->queues[cpu]);
+	nr = READ_ONCE(ring->numa_q_map[node].nr_queues);
+	if (nr && own)
+		nr--;
+	if (!nr || !fuse_uring_bg_many_files(&ring->numa_q_map[node], nodeid))
+		return NULL;
+
+	first = hash_64(nodeid, 32) % nr;
+	for_each_cpu(qid, ring->numa_q_map[node].registered_q_mask) {
+		queue = READ_ONCE(ring->queues[qid]);
+		if (!queue || queue == own)
+			continue;
+		/* distance from the file's first queue, wrapping around */
+		if ((pos++ + nr - first) % nr >= FUSE_URING_BG_FILE_QUEUES)
+			continue;
+		load = READ_ONCE(queue->load);
+		if (load < best_load) {
+			best = queue;
+			best_load = load;
+		}
+	}
+	return best;
+}
+
 static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
-						       bool background)
+						       bool background,
+						       u64 nodeid)
 {
 	unsigned int qid;
 	int node, tries = 0;
@@ -2058,16 +2129,11 @@ static struct fuse_ring_queue *fuse_uring_select_queue(struct fuse_ring *ring,
 	unsigned int cpu = task_cpu(current);
 	struct fuse_ring_queue *queue, *primary_queue = NULL;
 
-	/*
-	 * Background requests keep the CPU-to-queue map below. Writeback of a
-	 * file is submitted by one flusher on behalf of all its writers; spread
-	 * over every queue of the flusher's NUMA node, it keeps all of that
-	 * node's fuse server threads busy, and the synchronous requests of the
-	 * node's tasks (DLM locks, page reads of partial writes) wait behind it.
-	 */
-	if (READ_ONCE(queue_balance) && !background) {
-		queue = fuse_uring_select_balanced(ring,
-						   cpu % ring->max_nr_queues);
+	if (READ_ONCE(queue_balance)) {
+		cpu %= ring->max_nr_queues;
+		queue = background ?
+			fuse_uring_select_background(ring, cpu, nodeid) :
+			fuse_uring_select_balanced(ring, cpu);
 		if (queue)
 			return queue;
 	}
@@ -2179,7 +2245,7 @@ void fuse_uring_queue_fuse_req(struct fuse_iqueue *fiq, struct fuse_req *req)
 	int err;
 
 	err = -EINVAL;
-	queue = fuse_uring_select_queue(ring, false);
+	queue = fuse_uring_select_queue(ring, false, 0);
 	if (!queue)
 		goto err;
 
@@ -2238,7 +2304,7 @@ bool fuse_uring_queue_bq_req(struct fuse_req *req)
 	struct fuse_ring *ring = fc->ring;
 	struct fuse_ring_queue *queue;
 
-	queue = fuse_uring_select_queue(ring, true);
+	queue = fuse_uring_select_queue(ring, true, req->args->nodeid);
 	if (!queue)
 		return false;
 
