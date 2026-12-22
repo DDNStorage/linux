@@ -684,11 +684,20 @@ static bool fuse_cached_time_wins(struct fuse_conn *fc,
  * since.  Every such lock is retired by a sattr revoke, and size_grant_floor
  * holds only sizes a revoke or our own truncate established.  An attribute
  * reply is compared with size_floor, which takes every size the server
- * reported or wrote for us, the grants' included.  It is current only while
- * this node holds no write grant on the last page: under one the server may
- * answer from a lock it cached before our own writeback, so the caller does
- * not compare such a reply (fuse_size_lags_grant()).  The caller raises the
- * floors.
+ * reported or wrote for us, the grants' included, until our own cached data
+ * reaches the server (size_pushed).  Such a WRITE leaves the locks the server
+ * cached before it in place with the old size, and the server answers from
+ * them until the next sattr revoke, so from then on the reply is compared
+ * with size_grant_floor too.  A truncate still shows: it revokes our sattr
+ * lock, and the revoke raises size_grant_floor to every size before it and
+ * clears size_pushed.  Whether this node holds a write grant says nothing
+ * here: a grant taken after a truncate would hide it, and one revoked for a
+ * remote read leaves the old answer behind.  The caller raises the floors.
+ *
+ * Known gap: the server also sends (0, 0) when it gives up a byte-range lock
+ * over the whole file for a remote read.  That retires no sattr lock, but
+ * looks like a sattr revoke here, so a stale answer after it is still taken
+ * for a truncate.  Only the server can tell the two apart.
  *
  * Neither the shrink nor the size is applied here: other writers may hold
  * the inode lock shared, one of them with an extension claimed but not yet
@@ -706,7 +715,7 @@ bool fuse_size_floor_check(struct inode *inode, loff_t size,
 	if (!grant)
 		clear_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state);
 	if (sent->epoch != fi->size_floor_epoch ||
-	    size >= (grant ? sent->grant_floor : sent->floor))
+	    size >= (grant || sent->pushed ? sent->grant_floor : sent->floor))
 		return false;
 	set_bit(FUSE_I_SHRINK_PENDING, &fi->state);
 	set_mask_bits(&fi->inval_mask, 0, STATX_SIZE);
@@ -725,6 +734,7 @@ void fuse_size_floor_set(struct fuse_inode *fi, loff_t size)
 	lockdep_assert_held(&fi->lock);
 	fi->size_floor = size;
 	fi->size_grant_floor = size;
+	fi->size_pushed = false;
 	fi->size_floor_epoch++;
 	clear_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state);
 	clear_bit(FUSE_I_SHRINK_PENDING, &fi->state);
