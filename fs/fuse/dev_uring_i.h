@@ -181,6 +181,13 @@ struct fuse_queue_map {
 
 	/* cpu to qid mapping */
 	int *cpu_to_qid;
+
+	/*
+	 * File of the last background request and when it last changed, see
+	 * fuse_uring_bg_many_files()
+	 */
+	u64 bg_nodeid;
+	unsigned long bg_switched;
 };
 
 /**
