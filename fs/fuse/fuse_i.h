@@ -147,6 +147,7 @@ struct fuse_size_floor {
 	loff_t floor;
 	loff_t grant_floor;
 	u64 epoch;
+	bool pushed;
 };
 
 /** FUSE inode */
@@ -218,12 +219,16 @@ struct fuse_inode {
 	 * size_grant_floor only those established by a sattr revoke or our
 	 * own truncate, which a write grant's size cannot be below.
 	 * size_floor_epoch moves when our own truncate or an applied shrink
-	 * sets both, possibly lower.  Under fi->lock; see
-	 * fuse_size_floor_check().
+	 * sets both, possibly lower.
+	 * size_pushed: our own cached data reached the server since the last
+	 * sattr revoke, so the server may still answer from a lock it cached
+	 * before that, with a size below size_floor.
+	 * Under fi->lock; see fuse_size_floor_check().
 	 */
 	loff_t size_floor;
 	loff_t size_grant_floor;
 	u64 size_floor_epoch;
+	bool size_pushed;
 
 
 	/*
@@ -1463,6 +1468,8 @@ static inline void fuse_size_floor_sample(struct fuse_inode *fi,
 	sent->floor = fi->size_floor;
 	sent->grant_floor = fi->size_grant_floor;
 	sent->epoch = fi->size_floor_epoch;
+	/* A WRITE in flight may have reached the server already */
+	sent->pushed = fi->size_pushed || fi->writectr > 0;
 	spin_unlock(&fi->lock);
 }
 
@@ -1475,12 +1482,25 @@ static inline void fuse_size_floor_raise(struct fuse_inode *fi, loff_t size)
 }
 
 /*
+ * A FUSE_WRITE_CACHE write goes to the server without its sattr lock, so the
+ * locks the server cached before keep the size from before the write.  Called
+ * with fi->lock held.
+ */
+static inline void fuse_size_floor_push(struct fuse_inode *fi, loff_t size)
+{
+	fuse_size_floor_raise(fi, size);
+	fi->size_pushed = true;
+}
+
+/*
  * A size the server had when it revoked our sattr lock, which also retires
- * the locks it may answer a write grant from.  Called with fi->lock held.
+ * the locks it may answer a write grant or an attribute request from.  Called
+ * with fi->lock held.
  */
 static inline void fuse_size_floor_revoke(struct fuse_inode *fi, loff_t size)
 {
 	fuse_size_floor_raise(fi, size);
+	fi->size_pushed = false;
 	if (size > fi->size_grant_floor)
 		fi->size_grant_floor = size;
 }
