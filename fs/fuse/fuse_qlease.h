@@ -72,14 +72,20 @@ struct fuse_qlease_half {
  * fi->qlease_node, fi->qlease_uid/gid and l->inodes. Nothing else.
  *
  * l->lock protects the lease state: ug, tsd, split, renew_at, flushed_all_at,
- * flush_period, renewing, dying, the reset of used, and the arming of the work.
+ * flush_period, renewing, dying, the reset of used and written, and the arming
+ * of the two work items.
  * Every change of ug, tsd or renew_at is made in a
  * write_seqcount_begin(&l->seq) section under l->lock, so the write fast
  * path (fuse_qlease_check(), fuse_qlease_valid()) reads them with a
  * seqcount loop. It takes l->lock only to queue the background renewal when an
  * overwrite is admitted with ug expired or rejected (fuse_qlease_kick()), so
  * fuse_qlease_valid(), which marks nothing used, takes no lock. used is set
- * there with WRITE_ONCE() only.
+ * there with WRITE_ONCE() only. The first write after a full flush takes it too,
+ * to arm the next one (fuse_qlease_note_written()).
+ *
+ * l->flush_lock serializes the flush of a renewal with the full flush, which
+ * share the flush bits of an inode. It is taken before the spinlocks and held
+ * across filemap_flush(), which waits for no writeback.
  *
  * Lifetime: fi->qlease is set with rcu_assign_pointer() under
  * fc->qlease_lock and read under rcu_read_lock(). The last put removes the
@@ -89,7 +95,7 @@ struct fuse_qlease_half {
  * takes a reference with refcount_inc_not_zero() and treats failure as no
  * lease. While a lease is in the hash its count is at least one.
  *
- * References: one per linked inode and one while the work item is queued.
+ * References: one per linked inode and one while each work item is queued.
  * A renewal runs under its caller's reference (the writer's, or the queued
  * work's). The work and waitq live in the lease and are used only by
  * holders of a reference.
@@ -111,11 +117,14 @@ struct fuse_qlease {
 	unsigned long		flush_period;	/* jiffies, TTL of the newest TSD voucher */
 	bool			split;		/* redfsd reports a TSD TTL */
 	bool			used;		/* admitted a write since renewal */
+	bool			written;	/* admitted a write since full flush */
 	bool			renewing;
 	bool			dying;		/* conn going away: never arm */
 	struct list_head	inodes;		/* fc->qlease_lock */
 	wait_queue_head_t	waitq;		/* waiters for renewing */
-	struct delayed_work	work;
+	struct delayed_work	work;		/* renewal, expiry */
+	struct delayed_work	flush_work;	/* full flush */
+	struct mutex		flush_lock;
 	refcount_t		ref;
 	struct rcu_head		rcu;
 };

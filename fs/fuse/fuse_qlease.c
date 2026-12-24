@@ -40,6 +40,7 @@ MODULE_PARM_DESC(qlease_mmap_retry_ms,
 		 "Time an mmap admit error other than EDQUOT is retried (ms)");
 
 static void fuse_qlease_work(struct work_struct *work);
+static void fuse_qlease_flush_work(struct work_struct *work);
 static void fuse_qlease_iput_work(struct work_struct *work);
 static void fuse_qlease_unmap_work(struct work_struct *work);
 
@@ -149,6 +150,8 @@ void fuse_qlease_conn_shutdown(struct fuse_conn *fc)
 
 		if (cancel_delayed_work_sync(&victim->work))
 			fuse_qlease_put(victim);	/* queued work's ref */
+		if (cancel_delayed_work_sync(&victim->flush_work))
+			fuse_qlease_put(victim);
 		fuse_qlease_put(victim);
 	}
 
@@ -196,6 +199,8 @@ void fuse_qlease_conn_destroy(struct fuse_conn *fc)
 
 		if (cancel_delayed_work_sync(&victim->work))
 			fuse_qlease_put(victim);	/* queued work's ref */
+		if (cancel_delayed_work_sync(&victim->flush_work))
+			fuse_qlease_put(victim);
 
 		spin_lock(&fc->qlease_lock);
 		if (WARN_ON_ONCE(refcount_read(&victim->ref) != 1))
@@ -304,6 +309,45 @@ static struct fuse_qlease *fuse_qlease_linked(struct fuse_inode *fi)
 }
 
 /*
+ * Queue the full flush for half the TSD TTL after the last one, or in 100 ms if
+ * that passed, so that no TTL can cause a burst. The queued work holds one
+ * reference. With a redfsd that reports no TSD TTL every renewal flushes all
+ * dirty files, so nothing is queued. Called with l->lock held.
+ */
+static void fuse_qlease_arm_flush(struct fuse_qlease *l)
+{
+	unsigned long when = l->flushed_all_at + l->flush_period / 2;
+	unsigned long delay = msecs_to_jiffies(100);
+
+	lockdep_assert_held(&l->lock);
+	if (l->dying || !l->split)
+		return;
+	if (time_after(when, jiffies + delay))
+		delay = when - jiffies;
+	/* as in fuse_qlease_arm() */
+	if (!mod_delayed_work(system_unbound_wq, &l->flush_work, delay))
+		fuse_qlease_get(l);
+}
+
+/*
+ * A write was admitted under @l. The first one since the last full flush arms
+ * the next, so an idle lease has none queued. The caller holds a reference on
+ * @l or is under rcu_read_lock().
+ */
+static void fuse_qlease_note_written(struct fuse_qlease *l)
+{
+	if (READ_ONCE(l->written) || !refcount_inc_not_zero(&l->ref))
+		return;
+	spin_lock(&l->lock);
+	if (!l->written) {
+		WRITE_ONCE(l->written, true);
+		fuse_qlease_arm_flush(l);
+	}
+	spin_unlock(&l->lock);
+	fuse_qlease_put(l);
+}
+
+/*
  * Link @fi to @l; takes a reference for the link. The work exits without
  * re-arming when it finds no linked inode, so the first link of a lease
  * with no work queued arms it at the TSD deadline: it then expires or waits
@@ -319,6 +363,11 @@ static void fuse_qlease_link(struct fuse_inode *fi, struct fuse_qlease *l)
 	spin_lock(&l->lock);
 	if (list_empty(&l->inodes) && !delayed_work_pending(&l->work))
 		fuse_qlease_arm(l, l->tsd.deadline);
+	/* @fi may be dirty already, from another lease or its first write */
+	if (!l->written) {
+		WRITE_ONCE(l->written, true);
+		fuse_qlease_arm_flush(l);
+	}
 	spin_unlock(&l->lock);
 	fuse_qlease_get(l);
 	/*
@@ -509,6 +558,8 @@ static enum fuse_qlease_state fuse_qlease_state_rcu(struct fuse_inode *fi,
 	 */
 	if (use && !READ_ONCE(l->used))
 		WRITE_ONCE(l->used, true);
+	if (use)
+		fuse_qlease_note_written(l);
 	if (use && overwrite && !fuse_qlease_half_valid(&s.ug)) {
 		/* the kick reads used in the work, set above */
 		bool kicked = !time_before(jiffies, s.renew_at) &&
@@ -646,8 +697,8 @@ static unsigned long fuse_qlease_next_renew(const struct fuse_qlease *l)
  * Any reply that brings a newer TSD voucher sets the period of the full flush
  * from its TTL. redfsd refreshes TSD on its own, so the TTL can shrink as the
  * space fills without a renewal that asked for TSD, and the flush that reports
- * physical usage has to come sooner with it. A reply that repeats the voucher
- * only carries less time left and leaves the period alone.
+ * physical usage has to come sooner with it: a queued one moves. A reply that
+ * repeats the voucher only carries less time left and leaves the period alone.
  */
 static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 				    const struct fuse_quota_lease *ql,
@@ -684,8 +735,11 @@ static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 		tsd = fuse_qlease_half_apply(&l->tsd, newer, rejected, ttl,
 					      revive_tsd);
 	}
-	if (tsd && tsd_newer && ql->tsd_ttl_ms > 0)
+	if (tsd && tsd_newer && ql->tsd_ttl_ms > 0) {
 		l->flush_period = fuse_qlease_ttl(ql->tsd_ttl_ms);
+		if (l->written)
+			fuse_qlease_arm_flush(l);
+	}
 	/* Never move a voucher seq backwards */
 	if (tsd)
 		l->tsd.seq = max(l->tsd.seq, ql->tsd_seq);
@@ -841,6 +895,8 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 		INIT_LIST_HEAD(&l->inodes);
 		init_waitqueue_head(&l->waitq);
 		INIT_DELAYED_WORK(&l->work, fuse_qlease_work);
+		INIT_DELAYED_WORK(&l->flush_work, fuse_qlease_flush_work);
+		mutex_init(&l->flush_lock);
 		refcount_set(&l->ref, 1);	/* dropped below once linked */
 		/* nobody sees it before hash_add(); the lock is for lockdep */
 		spin_lock(&l->lock);
@@ -889,6 +945,8 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 			    !fuse_qlease_half_valid(&l->ug) || l->renewing))
 		ret = FUSE_QLEASE_RESTART;
 	spin_unlock(&l->lock);
+	if (wanted && !ret)
+		fuse_qlease_note_written(l);
 	fuse_qlease_put(l);
 out:
 	if (old)
@@ -1047,9 +1105,9 @@ static bool fuse_qlease_flush_wanted(struct fuse_inode *fi, bool all)
 
 /*
  * Start writeback of the linked inodes whose mapping is tagged dirty (D6):
- * those extended since their last flush, or all of them once half the granted
- * TSD TTL passed since that was last done (RED-60216 D2). Never waits for it.
- * The caller holds a reference on @l. A foreground renewer also holds its inode
+ * those extended since their last flush, or @all of them (RED-60216 D2). A
+ * renewal flushes the extended ones, fuse_qlease_flush_work() all of them.
+ * Never waits for the writeback. The caller holds a reference on @l. A foreground renewer also holds its inode
  * lock (a fault holds none) with its range lock in INIT, and a fault without
  * FAULT_FLAG_ALLOW_RETRY holds mmap_lock: writeback takes none of them.
  *
@@ -1081,20 +1139,17 @@ static bool fuse_qlease_flush_wanted(struct fuse_inode *fi, bool all)
  * just started. The caller drops them once its admit has returned, with no
  * lock held (fuse_qlease_renew()).
  */
-static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l)
+static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l,
+						     bool all)
 {
 	struct fuse_conn *fc = l->fc;
 	struct fuse_qlease_iputs *batch = NULL;
 	struct fuse_inode *fi;
 	unsigned int n = 0, cap = 0, left = 0, i;
 	unsigned long now = jiffies;
-	bool all, tried = false;
+	bool tried = false, again = false;
 
-	spin_lock(&l->lock);
-	all = !l->split ||
-	      !time_before(now, l->flushed_all_at + l->flush_period / 2);
-	spin_unlock(&l->lock);
-
+	mutex_lock(&l->flush_lock);
 	spin_lock(&fc->qlease_lock);
 	list_for_each_entry(fi, &l->inodes, qlease_node) {
 		if (!mapping_tagged(fi->inode.i_mapping, PAGECACHE_TAG_DIRTY))
@@ -1124,6 +1179,7 @@ static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l)
 		/* more are wanted than were counted: the next renewal's */
 		if (n == cap) {
 			set_bit(FUSE_I_QLEASE_FLUSH_RETRY, &fi->state);
+			again = true;
 			continue;
 		}
 		inode = igrab(inode);	/* NULL while being evicted */
@@ -1149,6 +1205,7 @@ static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l)
 		filemap_flush(mapping);	/* WB_SYNC_NONE */
 		if (test_bit(FUSE_I_WB_SKIPPED, &fi->state)) {
 			/* congested, nothing was started */
+			again = true;
 			if (all || retry)
 				set_bit(FUSE_I_QLEASE_FLUSH_RETRY, &fi->state);
 			if (extended)
@@ -1165,8 +1222,12 @@ out:
 	if (all && tried) {
 		spin_lock(&l->lock);
 		l->flushed_all_at = now;
+		/* skipped ones are dirty still: keep the full flush going */
+		if (again)
+			WRITE_ONCE(l->written, true);
 		spin_unlock(&l->lock);
 	}
+	mutex_unlock(&l->flush_lock);
 	trace_fuse_qlease_flush(l, n, left, all);
 	return batch;
 }
@@ -1252,7 +1313,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	write_seqcount_end(&l->seq);
 	spin_unlock(&l->lock);
 
-	batch = fuse_qlease_flush(l);
+	/* split changes to true at most, and a full flush does no harm then */
+	batch = fuse_qlease_flush(l, !READ_ONCE(l->split));
 	flags = fuse_qlease_renew_flags(l, &ug_only);
 	err = fuse_qlease_send_admit(via, &ql, background, flags);
 	/*
@@ -1342,6 +1404,9 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	write_seqcount_end(&l->seq);
 	spin_unlock(&l->lock);
 	wake_up_all(&l->waitq);
+	/* the write goes ahead even if the TTL it was granted ran out */
+	if (!err && !background)
+		fuse_qlease_note_written(l);
 
 	if (batch && background) {
 		fuse_qlease_put_inodes(batch);
@@ -1505,6 +1570,50 @@ static void fuse_qlease_work(struct work_struct *work)
 	/* TSD is expired or rejected */
 	trace_fuse_qlease_expire(l);
 	fuse_qlease_unmap_linked(l);
+out:
+	fuse_qlease_put(l);	/* the queued work's reference */
+}
+
+/*
+ * The full flush, half the TSD TTL after the last one (RED-60216 D2). It starts
+ * writeback of every dirty file and sends nothing: the writeback reports the
+ * physical usage, and a TSD voucher minted after it reflects that. Independent
+ * of the renewal, which can be in flight for seconds and which an unused lease
+ * does not send. Holds the queued work's reference.
+ *
+ * A write marks the lease before it dirties its pages, so a flush in between
+ * misses them. The flush therefore runs once more after the last one that saw
+ * a write, and stops after one that saw none.
+ */
+static void fuse_qlease_flush_work(struct work_struct *work)
+{
+	struct fuse_qlease *l = container_of(to_delayed_work(work),
+					      struct fuse_qlease, flush_work);
+	struct fuse_qlease_iputs *batch;
+	unsigned long start = jiffies;
+	bool again;
+
+	if (!READ_ONCE(l->fc->connected) || fuse_qlease_quota_off(l->fc))
+		goto out;
+
+	spin_lock(&l->lock);
+	if (l->dying || !l->split) {
+		spin_unlock(&l->lock);
+		goto out;
+	}
+	again = l->written;
+	WRITE_ONCE(l->written, false);
+	spin_unlock(&l->lock);
+
+	batch = fuse_qlease_flush(l, true);
+
+	spin_lock(&l->lock);
+	/* the clock did not advance: the flush failed for lack of memory */
+	if (again || l->written || time_before(l->flushed_all_at, start))
+		fuse_qlease_arm_flush(l);
+	spin_unlock(&l->lock);
+	if (batch)
+		fuse_qlease_put_inodes(batch);
 out:
 	fuse_qlease_put(l);	/* the queued work's reference */
 }
