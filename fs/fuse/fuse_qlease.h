@@ -37,6 +37,13 @@ struct inode;
 /* fuse_qlease_renew(): waited for another task's renewal; check again */
 #define FUSE_QLEASE_WAITED	5
 
+/* What a lock request admits, see fuse_get_dlm_lock() */
+enum fuse_qlease_admit {
+	FUSE_QLEASE_ADMIT_NONE,	/* nothing: no lease is checked */
+	FUSE_QLEASE_ADMIT_WRITE,	/* a write, classified by i_size */
+	FUSE_QLEASE_ADMIT_STORE,	/* a shared mmap store: an overwrite */
+};
+
 /* What the grant check sent before it checks again (fuse_qlease_recheck) */
 enum fuse_qlease_sent {
 	FUSE_QLEASE_SENT_NONE,
@@ -47,18 +54,32 @@ enum fuse_qlease_sent {
 };
 
 /*
+ * The state one voucher type gives a lease. It is valid while it is neither
+ * rejected nor past its deadline.
+ */
+struct fuse_qlease_half {
+	u64			seq;		/* newest voucher seq applied */
+	unsigned long		deadline;	/* jiffies */
+	unsigned long		reject_until;	/* jiffies, valid if rejected */
+	unsigned long		ttl;		/* granted with seq, in jiffies */
+	bool			rejected;
+};
+
+/*
  * Locking (lock order: fc->qlease_lock, then l->lock, then m->lock):
  *
  * fc->qlease_lock protects the hash (hnode) and the inode links: fi->qlease,
  * fi->qlease_node, fi->qlease_uid/gid and l->inodes. Nothing else.
  *
- * l->lock protects the lease state: tsd_seq, ug_seq, deadline, reject_until,
- * renew_at, rejected, renewing, dying, the reset of used, and the arming of
- * the work.
- * Every change of deadline, reject_until or rejected is made in a
+ * l->lock protects the lease state: ug, tsd, split, renew_at, renewing, dying,
+ * the reset of used, and the arming of the work.
+ * Every change of ug, tsd or renew_at is made in a
  * write_seqcount_begin(&l->seq) section under l->lock, so the write fast
  * path (fuse_qlease_check(), fuse_qlease_valid()) reads them with a
- * seqcount loop and takes no lock. used is set there with WRITE_ONCE() only.
+ * seqcount loop. It takes l->lock only to queue the background renewal when an
+ * overwrite is admitted with ug expired or rejected (fuse_qlease_kick()), so
+ * fuse_qlease_valid(), which marks nothing used, takes no lock. used is set
+ * there with WRITE_ONCE() only.
  *
  * Lifetime: fi->qlease is set with rcu_assign_pointer() under
  * fc->qlease_lock and read under rcu_read_lock(). The last put removes the
@@ -73,20 +94,22 @@ enum fuse_qlease_sent {
  * work's). The work and waitq live in the lease and are used only by
  * holders of a reference.
  */
+/*
+ * An overwrite needs tsd valid, an extending write both halves. A redfsd that
+ * reports no TSD TTL (split false) moves both halves together.
+ */
 struct fuse_qlease {
 	struct hlist_node	hnode;		/* fc->qlease_lock */
 	struct fuse_conn	*fc;
 	u64			lease_id;	/* constant */
 	spinlock_t		lock;
-	seqcount_spinlock_t	seq;		/* deadline, rejected, ... */
-	u64			tsd_seq;	/* newest TSD voucher seq applied */
-	u64			ug_seq;		/* newest UG voucher seq applied */
-	unsigned long		deadline;	/* jiffies */
-	unsigned long		reject_until;	/* jiffies, valid if rejected */
-	unsigned long		renew_at;	/* jiffies, half TTL */
+	seqcount_spinlock_t	seq;		/* ug, tsd, renew_at */
+	struct fuse_qlease_half ug;		/* user, group, logical dataset */
+	struct fuse_qlease_half tsd;		/* physical limits */
+	unsigned long		renew_at;	/* jiffies, half the smaller TTL */
+	bool			split;		/* redfsd reports a TSD TTL */
 	bool			used;		/* admitted a write since renewal */
 	bool			renewing;
-	bool			rejected;
 	bool			dying;		/* conn going away: never arm */
 	struct list_head	inodes;		/* fc->qlease_lock */
 	wait_queue_head_t	waitq;		/* waiters for renewing */
@@ -126,7 +149,8 @@ void fuse_qlease_inode_evict(struct fuse_inode *fi);
 int fuse_qlease_mmap_prepare(struct fuse_inode *fi);
 
 bool fuse_qlease_valid(struct fuse_inode *fi);
-int fuse_qlease_check(struct inode *inode, struct fuse_qlease **lp);
+int fuse_qlease_check(struct inode *inode, bool overwrite,
+		       struct fuse_qlease **lp);
 void fuse_qlease_put(struct fuse_qlease *l);
 int fuse_qlease_first_admit(struct inode *inode);
 int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,

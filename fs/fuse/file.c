@@ -1893,7 +1893,8 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (fc->writeback_cache && fc->dlm)
 		fuse_get_dlm_lock(file, iocb->ki_pos, iov_iter_count(to),
 				  FUSE_PAGE_LOCK_READ,
-				  range_locked ? &rlock : NULL, false, 0);
+				  range_locked ? &rlock : NULL,
+				  FUSE_QLEASE_ADMIT_NONE, 0);
 
 	/*
 	 * Ensure the range lock is LOCKED before touching the page cache:
@@ -1996,7 +1997,8 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			if (!window)
 				break;
 			fuse_get_dlm_lock(file, iocb->ki_pos, remain,
-					  FUSE_PAGE_LOCK_READ, &rlock, false, 0);
+					  FUSE_PAGE_LOCK_READ, &rlock,
+					  FUSE_QLEASE_ADMIT_NONE, 0);
 			err = fuse_range_lock_mark_locked(fi, &rlock);
 			if (err) {
 				res = err;
@@ -2696,7 +2698,7 @@ static int fuse_cache_wr_dlm_lock(struct file *file, loff_t pos, size_t len,
 				  struct fuse_range_lock *rlock)
 {
 	int err = fuse_get_dlm_lock(file, pos, len, FUSE_PAGE_LOCK_WRITE,
-				    rlock, true, 0);
+				    rlock, FUSE_QLEASE_ADMIT_WRITE, 0);
 
 	/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 	WARN_ON_ONCE(err == FUSE_QLEASE_RESTART);
@@ -2832,7 +2834,8 @@ static ssize_t fuse_cache_wr_append_place(struct kiocb *iocb,
 
 	/* @offset is ignored: the append asks from the page of i_size */
 	err = fuse_get_dlm_lock(file, 0, count, FUSE_PAGE_LOCK_WRITE, rlock,
-				true, FUSE_DLM_LOCK_APPEND);
+				FUSE_QLEASE_ADMIT_WRITE,
+				FUSE_DLM_LOCK_APPEND);
 	/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 	if (WARN_ON_ONCE(err == FUSE_QLEASE_RESTART))
 		err = -EIO;
@@ -4368,7 +4371,7 @@ static void fuse_write_grant_ahead(struct file *out, loff_t pos, size_t len)
 	 */
 	if (fuse_range_lock_try_mark_locked(fi, &rlock))
 		fuse_get_dlm_lock(out, pos, end - pos, FUSE_PAGE_LOCK_WRITE,
-				  &rlock, false, 0);
+				  &rlock, FUSE_QLEASE_ADMIT_NONE, 0);
 	fuse_range_lock_release(fi, &rlock);
 }
 
@@ -5584,7 +5587,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				 * all it takes.
 				 */
 				err = fuse_get_dlm_lock(file, bpos, blen,
-							mode, &rlock, qlease, 0);
+							mode, &rlock,
+							qlease ? FUSE_QLEASE_ADMIT_STORE :
+								 FUSE_QLEASE_ADMIT_NONE,
+							0);
 				if (qlease && err != -EINTR &&
 				    err != -ERESTARTSYS) {
 					if (err >= 0 || err == -ENOSYS) {
@@ -5686,7 +5692,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			 * checks no lease and takes the grant only.
 			 */
 			err = fuse_get_dlm_lock(file, bpos, blen, mode,
-						&rlock, qlease, 0);
+						&rlock,
+						qlease ? FUSE_QLEASE_ADMIT_STORE :
+							 FUSE_QLEASE_ADMIT_NONE,
+						0);
 			if (err < 0 && err != -ENOSYS) {
 				fuse_range_lock_release(fi, &rlock);
 				return vmf_error(err);

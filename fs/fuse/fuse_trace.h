@@ -431,6 +431,7 @@ TRACE_EVENT(fuse_qlease_reply,
 		__field(uint64_t,	tsd_seq)
 		__field(uint64_t,	ug_seq)
 		__field(int32_t,	ttl_ms)
+		__field(int32_t,	tsd_ttl_ms)
 		__field(uint32_t,	flags)
 		__field(int32_t,	error)
 		__field(bool,		wanted)
@@ -442,14 +443,15 @@ TRACE_EVENT(fuse_qlease_reply,
 		__entry->tsd_seq	= ql->tsd_seq;
 		__entry->ug_seq		= ql->ug_seq;
 		__entry->ttl_ms		= ql->ttl_ms;
+		__entry->tsd_ttl_ms	= ql->tsd_ttl_ms;
 		__entry->flags		= ql->flags;
 		__entry->error		= ql->error;
 		__entry->wanted		= wanted;
 	),
-	TP_printk("connection %u nodeid %llu lease %llx tsd_seq %llu ug_seq %llu ttl %d flags %x error %d wanted %d",
+	TP_printk("connection %u nodeid %llu lease %llx tsd_seq %llu ug_seq %llu ttl %d tsd_ttl %d flags %x error %d wanted %d",
 		  __entry->connection, __entry->nodeid, __entry->lease_id,
 		  __entry->tsd_seq, __entry->ug_seq, __entry->ttl_ms,
-		  __entry->flags,
+		  __entry->tsd_ttl_ms, __entry->flags,
 		  __entry->error, __entry->wanted)
 );
 
@@ -461,20 +463,25 @@ DECLARE_EVENT_CLASS(fuse_qlease_class,
 		__field(uint64_t,	lease_id)
 		__field(uint64_t,	tsd_seq)
 		__field(uint64_t,	ug_seq)
-		__field(long,		left_ms)
-		__field(bool,		rejected)
+		__field(long,		ug_left_ms)
+		__field(long,		tsd_left_ms)
+		__field(bool,		ug_rejected)
+		__field(bool,		tsd_rejected)
 	),
 	TP_fast_assign(
 		__entry->connection	= l->fc->dev;
 		__entry->lease_id	= l->lease_id;
-		__entry->tsd_seq	= l->tsd_seq;
-		__entry->ug_seq		= l->ug_seq;
-		__entry->left_ms	= (long)(l->deadline - jiffies) * 1000 / HZ;
-		__entry->rejected	= l->rejected;
+		__entry->tsd_seq	= l->tsd.seq;
+		__entry->ug_seq		= l->ug.seq;
+		__entry->ug_left_ms	= (long)(l->ug.deadline - jiffies) * 1000 / HZ;
+		__entry->tsd_left_ms	= (long)(l->tsd.deadline - jiffies) * 1000 / HZ;
+		__entry->ug_rejected	= l->ug.rejected;
+		__entry->tsd_rejected	= l->tsd.rejected;
 	),
-	TP_printk("connection %u lease %llx tsd_seq %llu ug_seq %llu left %ld ms rejected %d",
+	TP_printk("connection %u lease %llx tsd_seq %llu ug_seq %llu ug left %ld ms rejected %d tsd left %ld ms rejected %d",
 		  __entry->connection, __entry->lease_id, __entry->tsd_seq,
-		  __entry->ug_seq, __entry->left_ms, __entry->rejected)
+		  __entry->ug_seq, __entry->ug_left_ms, __entry->ug_rejected,
+		  __entry->tsd_left_ms, __entry->tsd_rejected)
 );
 
 DEFINE_EVENT(fuse_qlease_class, fuse_qlease_install,
@@ -501,15 +508,44 @@ TRACE_EVENT(fuse_qlease_flush,
 		  __entry->connection, __entry->lease_id, __entry->ninodes)
 );
 
+/*
+ * An overwrite or a store admitted by TSD while UG was expired or rejected;
+ * @kicked: it queued the background renewal
+ */
+TRACE_EVENT(fuse_qlease_overwrite,
+	TP_PROTO(struct inode *inode, uint64_t lease_id, bool ug_rejected,
+		 bool kicked),
+	TP_ARGS(inode, lease_id, ug_rejected, kicked),
+	TP_STRUCT__entry(
+		__field(dev_t,		connection)
+		__field(uint64_t,	nodeid)
+		__field(uint64_t,	lease_id)
+		__field(bool,		ug_rejected)
+		__field(bool,		kicked)
+	),
+	TP_fast_assign(
+		__entry->connection	= get_fuse_conn(inode)->dev;
+		__entry->nodeid		= get_fuse_inode(inode)->nodeid;
+		__entry->lease_id	= lease_id;
+		__entry->ug_rejected	= ug_rejected;
+		__entry->kicked		= kicked;
+	),
+	TP_printk("connection %u nodeid %llu lease %llx ug %s kicked %d",
+		  __entry->connection, __entry->nodeid, __entry->lease_id,
+		  __entry->ug_rejected ? "rejected" : "expired",
+		  __entry->kicked)
+);
+
 /* @flags: FUSE_QLEASE_* of the admit reply, 0 when @err is set */
 TRACE_EVENT(fuse_qlease_renew,
-	TP_PROTO(struct fuse_qlease *l, bool background, int err,
+	TP_PROTO(struct fuse_qlease *l, bool background, bool ug_only, int err,
 		 uint32_t flags),
-	TP_ARGS(l, background, err, flags),
+	TP_ARGS(l, background, ug_only, err, flags),
 	TP_STRUCT__entry(
 		__field(dev_t,		connection)
 		__field(uint64_t,	lease_id)
 		__field(bool,		background)
+		__field(bool,		ug_only)
 		__field(int,		err)
 		__field(uint32_t,	flags)
 	),
@@ -517,12 +553,13 @@ TRACE_EVENT(fuse_qlease_renew,
 		__entry->connection	= l->fc->dev;
 		__entry->lease_id	= l->lease_id;
 		__entry->background	= background;
+		__entry->ug_only	= ug_only;
 		__entry->err		= err;
 		__entry->flags		= flags;
 	),
-	TP_printk("connection %u lease %llx background %d err %d flags %x",
+	TP_printk("connection %u lease %llx background %d ug_only %d err %d flags %x",
 		  __entry->connection, __entry->lease_id, __entry->background,
-		  __entry->err, __entry->flags)
+		  __entry->ug_only, __entry->err, __entry->flags)
 );
 
 /*
@@ -543,8 +580,12 @@ TRACE_EVENT(fuse_qlease_renew_reply,
 		__field(uint64_t,	tsd_seq)
 		__field(uint64_t,	ug_seq)
 		__field(uint32_t,	flags)
-		__field(long,		left_ms)
-		__field(bool,		rejected)
+		__field(int32_t,	ttl_ms)
+		__field(int32_t,	tsd_ttl_ms)
+		__field(long,		ug_left_ms)
+		__field(long,		tsd_left_ms)
+		__field(bool,		ug_rejected)
+		__field(bool,		tsd_rejected)
 		__field(bool,		installed)
 	),
 	TP_fast_assign(
@@ -552,18 +593,24 @@ TRACE_EVENT(fuse_qlease_renew_reply,
 		__entry->lease_id	= l->lease_id;
 		__entry->reply_tsd_seq	= ql->tsd_seq;
 		__entry->reply_ug_seq	= ql->ug_seq;
-		__entry->tsd_seq	= l->tsd_seq;
-		__entry->ug_seq		= l->ug_seq;
+		__entry->tsd_seq	= l->tsd.seq;
+		__entry->ug_seq		= l->ug.seq;
 		__entry->flags		= ql->flags;
-		__entry->left_ms	= (long)(l->deadline - jiffies) * 1000 / HZ;
-		__entry->rejected	= l->rejected;
+		__entry->ttl_ms		= ql->ttl_ms;
+		__entry->tsd_ttl_ms	= ql->tsd_ttl_ms;
+		__entry->ug_left_ms	= (long)(l->ug.deadline - jiffies) * 1000 / HZ;
+		__entry->tsd_left_ms	= (long)(l->tsd.deadline - jiffies) * 1000 / HZ;
+		__entry->ug_rejected	= l->ug.rejected;
+		__entry->tsd_rejected	= l->tsd.rejected;
 		__entry->installed	= installed;
 	),
-	TP_printk("connection %u lease %llx reply tsd_seq %llu ug_seq %llu flags %x installed %d tsd_seq %llu ug_seq %llu left %ld ms rejected %d",
+	TP_printk("connection %u lease %llx reply tsd_seq %llu ug_seq %llu ttl %d tsd_ttl %d flags %x installed %d tsd_seq %llu ug_seq %llu ug left %ld ms rejected %d tsd left %ld ms rejected %d",
 		  __entry->connection, __entry->lease_id,
 		  __entry->reply_tsd_seq, __entry->reply_ug_seq,
+		  __entry->ttl_ms, __entry->tsd_ttl_ms,
 		  __entry->flags, __entry->installed, __entry->tsd_seq,
-		  __entry->ug_seq, __entry->left_ms, __entry->rejected)
+		  __entry->ug_seq, __entry->ug_left_ms, __entry->ug_rejected,
+		  __entry->tsd_left_ms, __entry->tsd_rejected)
 );
 
 /* The session quota state, fired once from the INIT reply */
