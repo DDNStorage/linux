@@ -2822,6 +2822,24 @@ static void fuse_write_behind(struct file *file, loff_t pos, size_t len,
 static void fuse_write_grant_ahead(struct file *out, loff_t pos, size_t len);
 static void fuse_write_run_advance(struct file *out, loff_t pos, loff_t next);
 
+/*
+ * The next quota lease renewal has to flush this growth. After the last page
+ * is dirty and i_size is raised: a renewal clears the bit before it starts
+ * writeback. A @size_before that another writer raised meanwhile sets it for
+ * nothing, which costs one flush.
+ */
+static void fuse_qlease_mark_extended(struct kiocb *iocb, ssize_t written,
+				      loff_t size_before)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+
+	if (get_fuse_conn(inode)->quota_lease && written > 0 &&
+	    iocb->ki_pos > size_before) {
+		smp_mb__before_atomic();	/* the pages are dirty first */
+		set_bit(FUSE_I_QLEASE_EXTENDED, &get_fuse_inode(inode)->state);
+	}
+}
+
 static ssize_t __fuse_cache_write_iter(struct kiocb *iocb, struct iov_iter *from,
 				       bool *size_moved, int *stream_seen)
 {
@@ -3415,11 +3433,15 @@ placed:
 		}
 
 		if ((iocb->ki_flags & IOCB_DIRECT) && !through) {
+			/* the fallback below leaves dirty pages */
+			loff_t size_before = i_size_read(inode);
+
 			written = generic_file_direct_write(iocb, from);
 			if (written < 0 || !iov_iter_count(from))
 				goto wb_out;
 			written = direct_write_fallback(iocb, from, written,
 					generic_perform_write(iocb, from));
+			fuse_qlease_mark_extended(iocb, written, size_before);
 		} else if (through) {
 			loff_t pos = iocb->ki_pos;
 
@@ -3475,9 +3497,13 @@ placed:
 				fuse_cached_write_update_time(inode);
 			}
 		} else {
+			/* before generic_perform_write() raises it */
+			loff_t size_before = i_size_read(inode);
+
 			written = generic_perform_write(iocb, from);
 			if (written > 0)
 				fuse_cached_write_update_time(inode);
+			fuse_qlease_mark_extended(iocb, written, size_before);
 		}
 wb_out:
 		if (range_locked)
@@ -4761,8 +4787,13 @@ static int fuse_writepages(struct address_space *mapping,
 		goto out;
 
 	if (wbc->sync_mode == WB_SYNC_NONE &&
-	    fc->num_background >= fc->congestion_threshold)
+	    fc->num_background >= fc->congestion_threshold) {
+		/* fuse_qlease_flush() looks at it after filemap_flush() */
+		if (fc->quota_lease)
+			set_bit(FUSE_I_WB_SKIPPED,
+				&get_fuse_inode(inode)->state);
 		return 0;
+	}
 
 	data.inode = inode;
 	data.wpa = NULL;
