@@ -13,6 +13,8 @@
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 
+#include "fuse_qlease.h"
+
 
 struct fuse_inode;
 
@@ -318,7 +320,9 @@ bool fuse_dlm_write_grant_exists(struct fuse_inode *inode);
  * a request can also return -EDQUOT (the owner is over quota) or another
  * admission error, with the grant possibly recorded. It does not return
  * FUSE_QLEASE_RESTART: it checks the grant and the lease again itself.
- * Grant-ahead, load faults and reads pass false; fuse_write_run_advance()
+ * A buffered write passes FUSE_QLEASE_ADMIT_WRITE, a store fault
+ * FUSE_QLEASE_ADMIT_STORE, which is always an overwrite. Grant-ahead, load
+ * faults and reads pass FUSE_QLEASE_ADMIT_NONE; fuse_write_run_advance()
  * requests no grant at all.
  *
  * @flags: 0, or FUSE_DLM_LOCK_APPEND for an append on a FUSE_APPEND_LOCK
@@ -329,6 +333,7 @@ bool fuse_dlm_write_grant_exists(struct fuse_inode *inode);
  */
 int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		      size_t length, enum fuse_page_lock_mode mode,
-		      struct fuse_range_lock *rlock, bool admit, u32 flags);
+		      struct fuse_range_lock *rlock,
+		      enum fuse_qlease_admit admit, u32 flags);
 
 #endif /* _FS_FUSE_DLM_CACHE_H */
