@@ -282,15 +282,15 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
 				fuse_file_free(ff);
 				return ERR_PTR(err);
 			} else {
-				/* No release needed */
-				kfree(ff->args);
-				ff->args = NULL;
-
 				/* we don't have open */
-				if (isdir)
+				if (isdir) {
+					/* No release needed */
+					kfree(ff->args);
+					ff->args = NULL;
 					fc->no_opendir = 1;
-				else
+				} else {
 					fc->no_open = 1;
+				}
 			}
 		}
 	}
