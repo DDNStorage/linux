@@ -642,6 +642,12 @@ static unsigned long fuse_qlease_next_renew(const struct fuse_qlease *l)
  * may revive that half; only a renewal does, and one that refreshed UG alone
  * revives TSD only from a newer voucher. Returns whether a half changed. Called
  * with l->lock held.
+ *
+ * Any reply that brings a newer TSD voucher sets the period of the full flush
+ * from its TTL. redfsd refreshes TSD on its own, so the TTL can shrink as the
+ * space fills without a renewal that asked for TSD, and the flush that reports
+ * physical usage has to come sooner with it. A reply that repeats the voucher
+ * only carries less time left and leaves the period alone.
  */
 static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 				    const struct fuse_quota_lease *ql,
@@ -678,6 +684,8 @@ static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 		tsd = fuse_qlease_half_apply(&l->tsd, newer, rejected, ttl,
 					      revive_tsd);
 	}
+	if (tsd && tsd_newer && ql->tsd_ttl_ms > 0)
+		l->flush_period = fuse_qlease_ttl(ql->tsd_ttl_ms);
 	/* Never move a voucher seq backwards */
 	if (tsd)
 		l->tsd.seq = max(l->tsd.seq, ql->tsd_seq);
@@ -694,19 +702,6 @@ static void fuse_qlease_set_renew_at(struct fuse_qlease *l,
 	write_seqcount_begin(&l->seq);
 	l->renew_at = when;
 	write_seqcount_end(&l->seq);
-}
-
-/*
- * The period of the full flush follows the TSD TTL granted at the install and
- * by a renewal that refreshed TSD. Any other reply carries what is left of a
- * voucher, which would shorten it. Called with l->lock held.
- */
-static void fuse_qlease_set_flush_period(struct fuse_qlease *l,
-					  const struct fuse_quota_lease *ql)
-{
-	lockdep_assert_held(&l->lock);
-	if (ql->tsd_ttl_ms > 0)
-		l->flush_period = fuse_qlease_ttl(ql->tsd_ttl_ms);
 }
 
 /*
@@ -853,7 +848,6 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 		l->tsd.deadline = jiffies;
 		l->flushed_all_at = jiffies;
 		fuse_qlease_apply_part(l, ql, true, true);
-		fuse_qlease_set_flush_period(l, ql);
 		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
 		spin_unlock(&l->lock);
 		hash_add(fc->qlease_hash, &l->hnode, l->lease_id);
@@ -1309,8 +1303,6 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 		bool revive_tsd = !ug_only || ql.tsd_seq > l->tsd.seq;
 		bool changed = fuse_qlease_apply_part(l, &ql, true, revive_tsd);
 
-		if (!ug_only)
-			fuse_qlease_set_flush_period(l, &ql);
 		trace_fuse_qlease_renew_reply(l, &ql, changed);
 		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
 		/* arm and answer from the resulting state, not the reply */
