@@ -855,11 +855,12 @@ static void fuse_get_dlm_lock_complete(struct fuse_mount *fm,
  *  one LOCKED (fencing further revokes) before being trusted; if a
  *  concurrent invalidate is found to have revoked it, @rlock is put
  *  back in INIT and a fresh grant is requested below instead.
- * @admit:  the caller admits a write: the grant check of a buffered write
- *	in fuse_cache_write_iter() or of a store fault in
- *	fuse_filemap_fault(). Every other caller takes a grant only and
- *	passes false: grant-ahead, a load fault and reads. On a quota_lease
- *	connection its write lock request carries FUSE_DLM_LOCK_NO_ADMIT,
+ * @admit:  FUSE_QLEASE_ADMIT_WRITE at the grant check of a buffered write
+ *	in fuse_cache_write_iter(), FUSE_QLEASE_ADMIT_STORE at that of a store
+ *	fault in fuse_filemap_fault(). Every other caller takes a grant only
+ *	and passes FUSE_QLEASE_ADMIT_NONE: grant-ahead, a load fault and
+ *	reads. On a quota_lease connection its write lock request carries
+ *	FUSE_DLM_LOCK_NO_ADMIT,
  *	so redfsd skips the owner lookup and the voucher fetch and answers
  *	an empty lease part. Whatever lease part comes back is still
  *	applied, but its result is ignored (fuse_qlease_apply() returns 0
@@ -873,7 +874,10 @@ static void fuse_get_dlm_lock_complete(struct fuse_mount *fm,
  *	(fuse_dlm_grant_size()). The append then lands at i_size.
  *
  * With @admit, a WRITE request on a quota enabled session checks the
- * inode's quota lease at the grant check, with @rlock LOCKED (D10):
+ * inode's quota lease at the grant check, with @rlock LOCKED (D10). An
+ * overwrite, which is a write that ends at or below i_size or a store, is
+ * decided by the TSD half of the lease alone. An extending write needs the
+ * TSD and the UG half (RED-60216 D1):
  *
  * - valid: nothing for quota; a cached grant returns at once, a missing
  *   one sends the lock upcall, whose reply can extend the lease;
@@ -890,11 +894,14 @@ static void fuse_get_dlm_lock_complete(struct fuse_mount *fm,
  * writer still held. After an admit, and after a lock reply that was the
  * write's first admission, @rlock is marked LOCKED again and the grant and
  * the lease are checked again: a revoke may have dropped the grant
- * meanwhile, and the lease linked may be expired or rejected. A lease
- * request that went through admits the write even if the lease is still
- * not valid at the next check (a reserved QUOTA_OFF reply, a TTL that
- * lapsed since), so each call sends at most one first admission and one
- * renewal of its own; waiting for another task's renewal does not count.
+ * meanwhile, and the lease linked may be expired or rejected. A first
+ * admission that went through, or a second renewal, admits the write even if
+ * the lease has expired or is missing at the next check (a reserved QUOTA_OFF
+ * reply, a TTL that lapsed since, a reply that changed neither half), but a
+ * half that decides the write and is rejected fails it. After the first
+ * renewal such a lease is renewed once more. So each call sends at most one
+ * first admission and two renewals of its own; waiting for another task's
+ * renewal does not count.
  * redfsd retries a lease request itself and never answers -EAGAIN: a first
  * admission, a renewal or a lock reply's lease part answered -EAGAIN fails
  * with -EIO. One interrupted by a signal (-EINTR), and a lease lock upcall
@@ -921,7 +928,8 @@ static void fuse_get_dlm_lock_complete(struct fuse_mount *fm,
  */
 int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		      size_t length, enum fuse_page_lock_mode mode,
-		      struct fuse_range_lock *rlock, bool admit, u32 flags)
+		      struct fuse_range_lock *rlock,
+		      enum fuse_qlease_admit admit, u32 flags)
 {
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
@@ -937,6 +945,7 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 	/* a QUOTA OFF session checks no lease */
 	bool check = admit && lease && !fuse_qlease_quota_off(fc);
 	bool admitted = false;	/* a lease request of this call went through */
+	bool renewed = false;	/* a renewal of this call went through */
 	bool unrecorded = false;
 	/* sent since the last check, for trace_fuse_qlease_recheck() */
 	enum fuse_qlease_sent sent = FUSE_QLEASE_SENT_NONE;
@@ -1001,10 +1010,21 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		sent = FUSE_QLEASE_SENT_NONE;
 
 		if (check) {
-			state = fuse_qlease_check(inode, admitted ? NULL : &l);
+			/*
+			 * An overwrite needs the TSD half of the lease only.
+			 * Classified on every pass: a grant of this call may
+			 * have moved i_size. A store never raises i_size, and
+			 * its batch may span it.
+			 */
+			bool overwrite = admit == FUSE_QLEASE_ADMIT_STORE ||
+				(!append && offset + (loff_t)length <=
+						i_size_read(inode));
+
+			state = fuse_qlease_check(inode, overwrite,
+						   admitted ? NULL : &l);
 			if (state < 0)
 				return state;	/* -EDQUOT, the hold applies */
-			/* One lease request of our own per call, see above */
+			/* No further lease request of our own, see above */
 			if (admitted)
 				state = 0;
 			wanted = state == FUSE_QLEASE_NONE;
@@ -1041,7 +1061,14 @@ int fuse_get_dlm_lock(struct file *file, loff_t offset,
 				sent = FUSE_QLEASE_SENT_ADMIT;
 			}
 			sent_err = err;
-			if (!err)
+			/*
+			 * A reply can change neither half, and one that was
+			 * expired stays so: after the first renewal check
+			 * again, and renew once more if it still is.
+			 */
+			if (!err && state == FUSE_QLEASE_RENEW && !renewed)
+				renewed = true;
+			else if (!err)
 				admitted = true;
 			else if (err != FUSE_QLEASE_RESTART)
 				return err;
