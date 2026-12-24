@@ -1347,9 +1347,23 @@ struct fuse_dlm_lock_out {
 };
 
 /*
- * Quota lease part of a write lock reply (40 bytes). The seqs order the
- * replies for one lease: a reply is newer than the state the kernel holds
- * when neither seq it used is older and at least one is newer.
+ * Quota lease part of a write lock reply (40 bytes).
+ *
+ * tsd_ttl_ms is the time left on the TSD voucher, 0 when lease_id is 0. It is
+ * never negative: the kernel reads a negative value as 0. > 0 with REJECTED:
+ * only the UG voucher is full. 0 with REJECTED: the TSD voucher is full, or the
+ * server does not report it. 0 in a grant: ttl_ms governs every write.
+ *
+ * The seqs order the replies for one lease:
+ * - tsd_ttl_ms > 0: the UG decision (ttl_ms, REJECTED) is ordered by ug_seq
+ *   (by tsd_seq with NO_UG) and the TSD decision (tsd_ttl_ms) by tsd_seq,
+ *   each on its own.
+ * - tsd_ttl_ms 0 with REJECTED, for a lease that has had a part with
+ *   tsd_ttl_ms > 0, and no grant with tsd_ttl_ms 0 since: the TSD voucher is
+ *   full. Ordered by tsd_seq alone; the UG decision is left as it is.
+ * - tsd_ttl_ms 0 otherwise, as from a server that does not report it: one
+ *   decision for both vouchers. A reply is newer when neither seq it used is
+ *   older and at least one is newer.
  */
 struct fuse_quota_lease {
 	uint64_t	lease_id;	/* 0: no lease, see flags and error */
@@ -1361,7 +1375,7 @@ struct fuse_quota_lease {
 	uint32_t	flags;		/* FUSE_QLEASE_* */
 	int32_t		error;		/* lease_id == 0 without QUOTA_OFF:
 					 * negative errno */
-	uint32_t	reserved;
+	int32_t		tsd_ttl_ms;	/* TSD voucher time left, see above */
 };
 
 #define FUSE_QLEASE_REJECTED	(1 << 0)
@@ -1387,7 +1401,9 @@ struct fuse_dlm_lock_lease_out {
  * @flags:	FUSE_QADMIT_RENEW: renewal of an expired lease or a background
  *		renewal, sent after starting writeback of the lease's linked
  *		inodes; without it, a first admission of an inode whose write
- *		grant is cached
+ *		grant is cached;
+ *		FUSE_QADMIT_UG_ONLY: with FUSE_QADMIT_RENEW, refresh the UG
+ *		voucher only; ignored without FUSE_QADMIT_RENEW
  * @reserved:	0
  */
 struct fuse_quota_admit_in {
@@ -1395,8 +1411,10 @@ struct fuse_quota_admit_in {
 	uint32_t	reserved;
 };
 
-/* The admit renews a lease; redfsd always refreshes the voucher */
+/* The admit renews a lease; redfsd refreshes the TSD and UG vouchers */
 #define FUSE_QADMIT_RENEW	(1 << 0)
+/* With FUSE_QADMIT_RENEW: refresh the UG voucher only */
+#define FUSE_QADMIT_UG_ONLY	(1 << 1)
 
 /*
  * Compound request header
