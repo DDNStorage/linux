@@ -1488,7 +1488,8 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (fc->writeback_cache && fc->dlm)
 		lock_err = fuse_get_dlm_lock(file, iocb->ki_pos,
 					     iov_iter_count(to),
-					     FUSE_PAGE_LOCK_READ, false, 0);
+					     FUSE_PAGE_LOCK_READ,
+					     FUSE_QLEASE_ADMIT_NONE, 0);
 
 	/* wb_sem is NULL on non-writeback+dlm mounts (gate inactive). */
 	if (!wb_sem)
@@ -1560,7 +1561,8 @@ retry:
 			percpu_up_read(wb_sem);
 			lock_err = fuse_get_dlm_lock(file, iocb->ki_pos,
 						     iov_iter_count(to),
-						     FUSE_PAGE_LOCK_READ, false, 0);
+						     FUSE_PAGE_LOCK_READ,
+						     FUSE_QLEASE_ADMIT_NONE, 0);
 			goto retry;
 		}
 
@@ -1602,7 +1604,8 @@ retry:
 			break;
 		if (!lock_err && fc->dlm)
 			lock_err = fuse_get_dlm_lock(file, iocb->ki_pos, remain,
-						     FUSE_PAGE_LOCK_READ, false, 0);
+						     FUSE_PAGE_LOCK_READ,
+						     FUSE_QLEASE_ADMIT_NONE, 0);
 	}
 
 	return total > 0 ? total : res;
@@ -2191,7 +2194,7 @@ static int fuse_cache_wr_dlm_lock(struct file *file, loff_t pos, size_t len,
 				  bool *unrecorded)
 {
 	int err = fuse_get_dlm_lock(file, pos, len, FUSE_PAGE_LOCK_WRITE,
-				    true, 0);
+				    FUSE_QLEASE_ADMIT_WRITE, 0);
 
 	/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 	WARN_ON_ONCE(err == FUSE_QLEASE_RESTART);
@@ -2367,7 +2370,8 @@ static ssize_t fuse_cache_wr_append_place(struct kiocb *iocb,
 
 		/* @offset is ignored: the append asks from the page of i_size */
 		err = fuse_get_dlm_lock(file, 0, count, FUSE_PAGE_LOCK_WRITE,
-					true, FUSE_DLM_LOCK_APPEND);
+					FUSE_QLEASE_ADMIT_WRITE,
+					FUSE_DLM_LOCK_APPEND);
 		/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 		if (WARN_ON_ONCE(err == FUSE_QLEASE_RESTART))
 			err = -EIO;
@@ -4366,7 +4370,9 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			 * takes.
 			 */
 			err = fuse_get_dlm_lock(file, bpos, blen, mode,
-						qlease, 0);
+						qlease ? FUSE_QLEASE_ADMIT_STORE :
+							 FUSE_QLEASE_ADMIT_NONE,
+						0);
 			if (qlease && err != -EINTR && err != -ERESTARTSYS) {
 				if (err >= 0 || err == -ENOSYS) {
 					fuse_qlease_mark_clear(fi);
@@ -4437,7 +4443,9 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 		 */
 		for (tries = 0; ; tries++) {
 			err = fuse_get_dlm_lock(file, bpos, blen, mode,
-						qlease, 0);
+						qlease ? FUSE_QLEASE_ADMIT_STORE :
+							 FUSE_QLEASE_ADMIT_NONE,
+						0);
 			if (err < 0 && err != -ENOSYS)
 				return vmf_error(err);
 			/*

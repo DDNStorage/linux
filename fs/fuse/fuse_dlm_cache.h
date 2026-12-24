@@ -11,6 +11,8 @@
 #include <linux/list.h>
 #include <linux/rwsem.h>
 
+#include "fuse_qlease.h"
+
 
 struct fuse_inode;
 
@@ -88,7 +90,9 @@ bool fuse_dlm_write_grant_exists(struct fuse_inode *inode);
  * return -EDQUOT (the owner is over quota) or another admission error,
  * with the grant possibly recorded. It does not return
  * FUSE_QLEASE_RESTART: it checks the grant and the lease again itself.
- * Load faults and reads pass false.
+ * A buffered write passes FUSE_QLEASE_ADMIT_WRITE, a store fault
+ * FUSE_QLEASE_ADMIT_STORE, which is always an overwrite. Load faults and
+ * reads pass FUSE_QLEASE_ADMIT_NONE.
  *
  * @flags: 0, or FUSE_DLM_LOCK_APPEND for an append on a FUSE_APPEND_LOCK
  * connection: the grant asked for runs from the page of i_size to OFF_MAX,
@@ -97,6 +101,6 @@ bool fuse_dlm_write_grant_exists(struct fuse_inode *inode);
  */
 int fuse_get_dlm_lock(struct file *file, loff_t offset,
 		      size_t length, enum fuse_page_lock_mode mode,
-		      bool admit, u32 flags);
+		      enum fuse_qlease_admit admit, u32 flags);
 
 #endif /* _FS_FUSE_DLM_CACHE_H */
