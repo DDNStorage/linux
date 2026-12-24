@@ -491,21 +491,32 @@ DEFINE_EVENT(fuse_qlease_class, fuse_qlease_extend,
 DEFINE_EVENT(fuse_qlease_class, fuse_qlease_expire,
 	     TP_PROTO(struct fuse_qlease *l), TP_ARGS(l));
 
+/*
+ * @ninodes: inodes writeback was asked for, including those where congestion
+ * made it start nothing; @nleft: dirty ones left alone, overwritten only;
+ * @all: every dirty inode was due
+ */
 TRACE_EVENT(fuse_qlease_flush,
-	TP_PROTO(struct fuse_qlease *l, unsigned int ninodes),
-	TP_ARGS(l, ninodes),
+	TP_PROTO(struct fuse_qlease *l, unsigned int ninodes,
+		 unsigned int nleft, bool all),
+	TP_ARGS(l, ninodes, nleft, all),
 	TP_STRUCT__entry(
 		__field(dev_t,		connection)
 		__field(uint64_t,	lease_id)
 		__field(unsigned int,	ninodes)
+		__field(unsigned int,	nleft)
+		__field(bool,		all)
 	),
 	TP_fast_assign(
 		__entry->connection	= l->fc->dev;
 		__entry->lease_id	= l->lease_id;
 		__entry->ninodes	= ninodes;
+		__entry->nleft		= nleft;
+		__entry->all		= all;
 	),
-	TP_printk("connection %u lease %llx inodes %u",
-		  __entry->connection, __entry->lease_id, __entry->ninodes)
+	TP_printk("connection %u lease %llx inodes %u left %u all %d",
+		  __entry->connection, __entry->lease_id, __entry->ninodes,
+		  __entry->nleft, __entry->all)
 );
 
 /*
