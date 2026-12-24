@@ -3616,6 +3616,8 @@ placed:
 		loff_t pos = iocb->ki_pos;
 		loff_t end = pos + count;
 		loff_t orig_size = 0;
+		/* before the claim below, or iomap, raises it */
+		loff_t size_before = i_size_read(inode);
 		bool extended = false;
 
 		/*
@@ -3657,6 +3659,18 @@ placed:
 		written = fuse_writeback_write_iter(iocb, from, file);
 		if (written > 0)
 			fuse_cached_write_update_time(inode);
+		/*
+		 * The next quota lease renewal has to flush this growth. After
+		 * the last page is dirty and i_size is raised: a renewal clears
+		 * the bit before it starts writeback. A size_before that
+		 * another writer raised meanwhile sets it for nothing, which
+		 * costs one flush.
+		 */
+		if (fc->quota_lease && written > 0 &&
+		    iocb->ki_pos > size_before) {
+			smp_mb__before_atomic();	/* the pages are dirty first */
+			set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+		}
 
 		/*
 		 * Reconcile the speculative extension with what was actually
@@ -4946,8 +4960,13 @@ static int fuse_writepages(struct address_space *mapping,
 		return -EIO;
 
 	if (wbc->sync_mode == WB_SYNC_NONE &&
-	    fc->num_background >= fc->congestion_threshold)
+	    fc->num_background >= fc->congestion_threshold) {
+		/* fuse_qlease_flush() looks at it after filemap_flush() */
+		if (fc->quota_lease)
+			set_bit(FUSE_I_WB_SKIPPED,
+				&get_fuse_inode(inode)->state);
 		return 0;
+	}
 
 	return iomap_writepages(&wpc);
 }
