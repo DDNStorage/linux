@@ -1178,20 +1178,23 @@ out:
 }
 
 /*
- * The FUSE_QADMIT_* flags of a renewal sent now: UG alone while the TSD time
- * left covers the next UG period (RED-60216 D4), which is the granted UG TTL,
- * or the renewal interval while UG is rejected.
+ * The FUSE_QADMIT_* flags of a renewal sent now. It asks for UG alone while the
+ * TSD time left covers the next UG period (RED-60216 D4), which is the granted
+ * UG TTL, or the renewal interval while UG is rejected, and else for TSD too.
+ * @ug_only returns which. A server that reports no TSD TTL is never sent
+ * FUSE_QADMIT_TSD, and its renewals count for both halves.
  */
-static uint32_t fuse_qlease_renew_flags(struct fuse_qlease *l)
+static uint32_t fuse_qlease_renew_flags(struct fuse_qlease *l, bool *ug_only)
 {
 	uint32_t flags = FUSE_QADMIT_RENEW;
 	unsigned long period;
 
 	spin_lock(&l->lock);
 	period = l->ug.rejected ? fuse_qlease_reject_renew() : l->ug.ttl;
-	if (l->split && fuse_qlease_half_valid(&l->tsd) &&
-	    fuse_qlease_half_left(&l->tsd) >= period)
-		flags |= FUSE_QADMIT_UG_ONLY;
+	*ug_only = l->split && fuse_qlease_half_valid(&l->tsd) &&
+		   fuse_qlease_half_left(&l->tsd) >= period;
+	if (l->split && !*ug_only)
+		flags |= FUSE_QADMIT_TSD;
 	spin_unlock(&l->lock);
 	return flags;
 }
@@ -1218,7 +1221,7 @@ static uint32_t fuse_qlease_renew_flags(struct fuse_qlease *l)
  * newer TSD voucher), -EDQUOT (TSD is rejected after the reply, or the request
  * failed with -EDQUOT), -ERESTARTSYS or the request error.
  *
- * Only a renewal that carried FUSE_QADMIT_UG_ONLY returns RESTART for an
+ * Only a renewal of UG alone returns RESTART for an
  * expired TSD. One that refreshed both returns 0 even when the TTL it was
  * granted has already run out (qlease_max_ttl_ms=0): asking until it has not
  * could repeat for ever. fuse_get_dlm_lock() asks once more at most.
@@ -1237,6 +1240,7 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	struct fuse_qlease_iputs *batch;
 	struct fuse_quota_lease ql;
 	uint32_t flags;
+	bool ug_only;
 	int err;
 
 	spin_lock(&l->lock);
@@ -1255,7 +1259,7 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	spin_unlock(&l->lock);
 
 	batch = fuse_qlease_flush(l);
-	flags = fuse_qlease_renew_flags(l);
+	flags = fuse_qlease_renew_flags(l, &ug_only);
 	err = fuse_qlease_send_admit(via, &ql, background, flags);
 	/*
 	 * A dedicated admit never answers lease_id 0 without an error or
@@ -1265,8 +1269,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	    (!ql.lease_id ||
 	     (!(ql.flags & FUSE_QLEASE_REJECTED) && ql.ttl_ms <= 0)))
 		err = -EIO;
-	trace_fuse_qlease_renew(l, background, flags & FUSE_QADMIT_UG_ONLY,
-				 err, err ? 0 : ql.flags);
+	trace_fuse_qlease_renew(l, background, ug_only, err,
+				 err ? 0 : ql.flags);
 
 	if (!err && !(ql.flags & FUSE_QLEASE_QUOTA_OFF) &&
 	    ql.lease_id != l->lease_id) {
@@ -1302,11 +1306,10 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 		 * flight. Its reply carries what is left of redfsd's TSD
 		 * voucher: a newer one than ours revives the half.
 		 */
-		bool revive_tsd = !(flags & FUSE_QADMIT_UG_ONLY) ||
-				  ql.tsd_seq > l->tsd.seq;
+		bool revive_tsd = !ug_only || ql.tsd_seq > l->tsd.seq;
 		bool changed = fuse_qlease_apply_part(l, &ql, true, revive_tsd);
 
-		if (!(flags & FUSE_QADMIT_UG_ONLY))
+		if (!ug_only)
 			fuse_qlease_set_flush_period(l, &ql);
 		trace_fuse_qlease_renew_reply(l, &ql, changed);
 		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
@@ -1317,8 +1320,7 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 		} else {
 			fuse_qlease_arm(l, l->renew_at);
 			/* not after a full renewal, see above */
-			if ((flags & FUSE_QADMIT_UG_ONLY) &&
-			    fuse_qlease_half_expired(&l->tsd))
+			if (ug_only && fuse_qlease_half_expired(&l->tsd))
 				err = FUSE_QLEASE_RESTART;
 		}
 	} else if (err == -EDQUOT) {
