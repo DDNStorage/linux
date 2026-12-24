@@ -108,7 +108,7 @@ struct fuse_qlease {
 	struct fuse_qlease_half tsd;		/* physical limits */
 	unsigned long		renew_at;	/* jiffies, half the smaller TTL */
 	unsigned long		flushed_all_at;	/* jiffies, last full flush */
-	unsigned long		flush_period;	/* jiffies, granted TSD TTL */
+	unsigned long		flush_period;	/* jiffies, TTL of the newest TSD voucher */
 	bool			split;		/* redfsd reports a TSD TTL */
 	bool			used;		/* admitted a write since renewal */
 	bool			renewing;
