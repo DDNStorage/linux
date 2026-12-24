@@ -2232,6 +2232,24 @@ static void fuse_cached_write_update_time(struct inode *inode)
 }
 
 /*
+ * The next quota lease renewal has to flush this growth. After the last page
+ * is dirty and i_size is raised: a renewal clears the bit before it starts
+ * writeback. A @size_before that another writer raised meanwhile sets it for
+ * nothing, which costs one flush.
+ */
+static void fuse_qlease_mark_extended(struct kiocb *iocb, ssize_t written,
+				      loff_t size_before)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+
+	if (get_fuse_conn(inode)->quota_lease && written > 0 &&
+	    iocb->ki_pos > size_before) {
+		smp_mb__before_atomic();	/* the pages are dirty first */
+		set_bit(FUSE_I_QLEASE_EXTENDED, &get_fuse_inode(inode)->state);
+	}
+}
+
+/*
  * __generic_file_write_iter() without its file_remove_privs(): the caller
  * has already dropped privileges outside the coherency gate, and this runs
  * inside it.  See fuse_cache_write_iter().
@@ -2239,6 +2257,8 @@ static void fuse_cached_write_update_time(struct inode *inode)
 static ssize_t fuse_cache_perform_write(struct kiocb *iocb,
 					struct iov_iter *from)
 {
+	/* before the write raises it */
+	loff_t size_before = i_size_read(file_inode(iocb->ki_filp));
 	ssize_t ret;
 
 	ret = file_update_time(iocb->ki_filp);
@@ -2249,11 +2269,14 @@ static ssize_t fuse_cache_perform_write(struct kiocb *iocb,
 		ret = generic_file_direct_write(iocb, from);
 		if (ret < 0 || !iov_iter_count(from))
 			return ret;
-		return direct_write_fallback(iocb, from, ret,
-					     generic_perform_write(iocb, from));
+		ret = direct_write_fallback(iocb, from, ret,
+					    generic_perform_write(iocb, from));
+	} else {
+		ret = generic_perform_write(iocb, from);
 	}
 
-	return generic_perform_write(iocb, from);
+	fuse_qlease_mark_extended(iocb, ret, size_before);
+	return ret;
 }
 
 /*
@@ -3619,8 +3642,13 @@ static int fuse_writepages(struct address_space *mapping,
 		goto out;
 
 	if (wbc->sync_mode == WB_SYNC_NONE &&
-	    fc->num_background >= fc->congestion_threshold)
+	    fc->num_background >= fc->congestion_threshold) {
+		/* fuse_qlease_flush() looks at it after filemap_flush() */
+		if (fc->quota_lease)
+			set_bit(FUSE_I_WB_SKIPPED,
+				&get_fuse_inode(inode)->state);
 		return 0;
+	}
 
 	data.inode = inode;
 	data.wpa = NULL;
