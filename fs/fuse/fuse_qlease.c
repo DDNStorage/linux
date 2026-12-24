@@ -18,6 +18,11 @@ module_param(qlease_reject_hold_ms, uint, 0644);
 MODULE_PARM_DESC(qlease_reject_hold_ms,
 		 "Time a rejected quota lease fails writes locally (ms)");
 
+static unsigned int qlease_reject_renew_ms = 2500;
+module_param(qlease_reject_renew_ms, uint, 0644);
+MODULE_PARM_DESC(qlease_reject_renew_ms,
+		 "Interval of background renewals while only the user, group or logical dataset limit is full (ms, at least 100)");
+
 /*
  * redfsd gives a sys voucher ttl_ms INT32_MAX (~24.8 days). The server's
  * longest real voucher TTL is 100 s, so the 120 s cap only clips that case,
@@ -53,6 +58,7 @@ void fuse_qlease_conn_init(struct fuse_conn *fc)
 {
 	/* wire layouts shared with redfsd (src/fuse/fuse.hpp) */
 	BUILD_BUG_ON(sizeof(struct fuse_quota_lease) != 40);
+	BUILD_BUG_ON(offsetof(struct fuse_quota_lease, tsd_ttl_ms) != 36);
 	BUILD_BUG_ON(sizeof(struct fuse_quota_admit_in) != 8);
 	BUILD_BUG_ON(sizeof(struct fuse_dlm_lock_lease_out) != 64);
 	BUILD_BUG_ON(offsetof(struct fuse_dlm_lock_lease_out, lease) != 24);
@@ -300,7 +306,7 @@ static struct fuse_qlease *fuse_qlease_linked(struct fuse_inode *fi)
 /*
  * Link @fi to @l; takes a reference for the link. The work exits without
  * re-arming when it finds no linked inode, so the first link of a lease
- * with no work queued arms it at the deadline: it then expires or waits
+ * with no work queued arms it at the TSD deadline: it then expires or waits
  * for a renewal as usual. This is no renewal at a lock reply (D5).
  */
 static void fuse_qlease_link(struct fuse_inode *fi, struct fuse_qlease *l)
@@ -312,7 +318,7 @@ static void fuse_qlease_link(struct fuse_inode *fi, struct fuse_qlease *l)
 	 */
 	spin_lock(&l->lock);
 	if (list_empty(&l->inodes) && !delayed_work_pending(&l->work))
-		fuse_qlease_arm(l, l->deadline);
+		fuse_qlease_arm(l, l->tsd.deadline);
 	spin_unlock(&l->lock);
 	fuse_qlease_get(l);
 	/*
@@ -367,21 +373,33 @@ void fuse_qlease_inode_evict(struct fuse_inode *fi)
 		fuse_qlease_put(l);
 }
 
-static bool fuse_qlease_expired(struct fuse_qlease *l)
+static bool fuse_qlease_half_expired(const struct fuse_qlease_half *h)
 {
-	return !time_before(jiffies, l->deadline);
+	return !time_before(jiffies, h->deadline);
 }
 
-static bool fuse_qlease_rejected_now(struct fuse_qlease *l)
+/* Rejected within the hold time: the caller fails without a request */
+static bool fuse_qlease_half_held(const struct fuse_qlease_half *h)
 {
-	return l->rejected && time_before(jiffies, l->reject_until);
+	return h->rejected && time_before(jiffies, h->reject_until);
+}
+
+static bool fuse_qlease_half_valid(const struct fuse_qlease_half *h)
+{
+	return !h->rejected && !fuse_qlease_half_expired(h);
+}
+
+/* Jiffies until the deadline of @h, 0 when it passed */
+static unsigned long fuse_qlease_half_left(const struct fuse_qlease_half *h)
+{
+	return fuse_qlease_half_expired(h) ? 0 : h->deadline - jiffies;
 }
 
 /* The state the write fast path reads, as one snapshot */
 struct fuse_qlease_snap {
-	unsigned long	deadline;
-	unsigned long	reject_until;
-	bool		rejected;
+	struct fuse_qlease_half ug;
+	struct fuse_qlease_half tsd;
+	unsigned long		renew_at;
 };
 
 /* Lockless: a seqcount read of the state written under l->lock */
@@ -392,9 +410,9 @@ static void fuse_qlease_snapshot(struct fuse_qlease *l,
 
 	do {
 		seq = read_seqcount_begin(&l->seq);
-		s->deadline = l->deadline;
-		s->reject_until = l->reject_until;
-		s->rejected = l->rejected;
+		s->ug = l->ug;
+		s->tsd = l->tsd;
+		s->renew_at = l->renew_at;
 	} while (read_seqcount_retry(&l->seq, seq));
 }
 
@@ -403,18 +421,57 @@ enum fuse_qlease_state {
 	FUSE_QLEASE_ST_VALID,
 	FUSE_QLEASE_ST_NONE,		/* no lease, or the owner changed */
 	FUSE_QLEASE_ST_REJECTED,	/* within its hold time */
-	FUSE_QLEASE_ST_RENEW,		/* expired, or past its hold time */
+	FUSE_QLEASE_ST_REJECT_OLD,	/* rejected, past its hold time */
+	FUSE_QLEASE_ST_EXPIRED,
 };
 
+static enum fuse_qlease_state
+fuse_qlease_half_state(const struct fuse_qlease_half *h)
+{
+	if (h->rejected)
+		return fuse_qlease_half_held(h) ? FUSE_QLEASE_ST_REJECTED :
+						   FUSE_QLEASE_ST_REJECT_OLD;
+	return fuse_qlease_half_expired(h) ? FUSE_QLEASE_ST_EXPIRED :
+					      FUSE_QLEASE_ST_VALID;
+}
+
 /*
- * The lease rules for @fi without a lock, under rcu_read_lock(). A valid
- * lease is marked used when @use. *@lp is the lease found, which may be
+ * An overwrite was admitted while UG is expired or rejected, and renew_at has
+ * passed: run the work now, which renews. The overwrite does not wait. Moving
+ * renew_at on by the hold time keeps the writes that follow, and a failing
+ * redfsd, from queueing it again at once. Called under rcu_read_lock().
+ */
+static bool fuse_qlease_kick(struct fuse_qlease *l)
+{
+	bool kicked = false;
+
+	if (READ_ONCE(l->renewing) || !refcount_inc_not_zero(&l->ref))
+		return false;
+	spin_lock(&l->lock);
+	if (!l->renewing && !l->dying && !time_before(jiffies, l->renew_at)) {
+		write_seqcount_begin(&l->seq);
+		l->renew_at = jiffies +
+			      msecs_to_jiffies(max(qlease_reject_hold_ms, 100U));
+		write_seqcount_end(&l->seq);
+		fuse_qlease_arm(l, jiffies);
+		kicked = true;
+	}
+	spin_unlock(&l->lock);
+	fuse_qlease_put(l);
+	return kicked;
+}
+
+/*
+ * The lease rules for @fi without a lock, under rcu_read_lock(). The TSD half
+ * decides an @overwrite, both halves decide an extending write, TSD first. A
+ * valid lease is marked used when @use. *@lp is the lease found, which may be
  * used only until rcu_read_unlock() without a reference.
  */
 static enum fuse_qlease_state fuse_qlease_state_rcu(struct fuse_inode *fi,
 						      struct fuse_qlease **lp,
-						      bool use)
+						      bool overwrite, bool use)
 {
+	enum fuse_qlease_state state;
 	struct fuse_qlease_snap s;
 	struct fuse_qlease *l;
 
@@ -437,10 +494,11 @@ static enum fuse_qlease_state fuse_qlease_state_rcu(struct fuse_inode *fi,
 	if (rcu_access_pointer(fi->qlease) != l)
 		return FUSE_QLEASE_ST_NONE;
 	fuse_qlease_snapshot(l, &s);
-	if (s.rejected && time_before(jiffies, s.reject_until))
-		return FUSE_QLEASE_ST_REJECTED;
-	if (s.rejected || !time_before(jiffies, s.deadline))
-		return FUSE_QLEASE_ST_RENEW;
+	state = fuse_qlease_half_state(&s.tsd);
+	if (state == FUSE_QLEASE_ST_VALID && !overwrite)
+		state = fuse_qlease_half_state(&s.ug);
+	if (state != FUSE_QLEASE_ST_VALID)
+		return state;
 	/*
 	 * The renewal resets used under l->lock. A write whose set races that
 	 * reset may go uncounted; a later write sets it again. If the writer
@@ -451,24 +509,36 @@ static enum fuse_qlease_state fuse_qlease_state_rcu(struct fuse_inode *fi,
 	 */
 	if (use && !READ_ONCE(l->used))
 		WRITE_ONCE(l->used, true);
+	if (use && overwrite && !fuse_qlease_half_valid(&s.ug)) {
+		/* the kick reads used in the work, set above */
+		bool kicked = !time_before(jiffies, s.renew_at) &&
+			      fuse_qlease_kick(l);
+
+		trace_fuse_qlease_overwrite(&fi->inode, l->lease_id,
+					     s.ug.rejected, kicked);
+	}
 	return FUSE_QLEASE_ST_VALID;
 }
 
-/* Whether @fi has a valid lease, marking it used if @use. Takes no lock. */
+/*
+ * Whether @fi has a lease that admits a shared mmap store, an overwrite,
+ * marking it used if @use. Sends nothing and never sleeps.
+ */
 static bool fuse_qlease_valid_use(struct fuse_inode *fi, bool use)
 {
 	struct fuse_qlease *l;
 	bool valid;
 
 	rcu_read_lock();
-	valid = fuse_qlease_state_rcu(fi, &l, use) == FUSE_QLEASE_ST_VALID;
+	valid = fuse_qlease_state_rcu(fi, &l, true, use) ==
+		FUSE_QLEASE_ST_VALID;
 	rcu_read_unlock();
 	return valid;
 }
 
 /*
- * Whether @fi has a valid lease; does not mark it used. Takes no lock: the
- * fault fast path calls it under mmap_lock.
+ * Whether @fi has a lease that admits a store; does not mark it used. Takes
+ * no lock: the fault fast path calls it under mmap_lock.
  */
 bool fuse_qlease_valid(struct fuse_inode *fi)
 {
@@ -476,79 +546,176 @@ bool fuse_qlease_valid(struct fuse_inode *fi)
 }
 
 /*
- * The TTL a lease part is installed with: the server's TTL capped at
- * qlease_max_ttl_ms. redfsd gives a sys voucher ttl_ms INT32_MAX (~24.8
- * days); the server's longest real voucher TTL is 100 s, so the 120 s
- * default only clips that case, and a lease is renewed at least every
- * minute.
+ * The TTL a lease half is installed with: the server's TTL capped at
+ * qlease_max_ttl_ms. redfsd gives a sys voucher INT32_MAX (~24.8 days); the
+ * server's longest real voucher TTL is 100 s, so the 120 s default only clips
+ * that case, and a lease is renewed at least every minute.
  */
-static unsigned long fuse_qlease_ttl(const struct fuse_quota_lease *ql)
+static unsigned long fuse_qlease_ttl(s32 ttl_ms)
 {
-	u32 cap = READ_ONCE(qlease_max_ttl_ms);
+	if (ttl_ms <= 0)
+		return 0;
+	return msecs_to_jiffies(min_t(u32, ttl_ms,
+				      READ_ONCE(qlease_max_ttl_ms)));
+}
 
-	return msecs_to_jiffies(min_t(u32, ql->ttl_ms > 0 ? ql->ttl_ms : 0,
-				      cap));
+/* The interval of background renewals while UG is rejected, in jiffies */
+static unsigned long fuse_qlease_reject_renew(void)
+{
+	return msecs_to_jiffies(max(READ_ONCE(qlease_reject_renew_ms), 100U));
 }
 
 /*
- * Whether lease part @ql is newer than the state @l holds. A reply is newer
- * when neither voucher seq it used is older and at least one is newer. A
- * reply newer in one seq and older in the other was decided from vouchers
- * of different ages (two sthreads racing) and is not applied over a valid
- * lease: applying a stale "valid" would drop a correct rejection, and a
- * stale REJECTED would fail an owner under quota. The next renewal settles
- * it. ug_seq counts only when the reply used a UG voucher.
+ * Whether part @ql, from a redfsd that reports no TSD TTL, is newer than the
+ * state @l holds: neither voucher seq it used is older and at least one is
+ * newer. Such a part has one decision for both vouchers, so one newer in one
+ * seq and older in the other was decided from vouchers of different ages and
+ * is not applied over a valid lease. ug_seq counts only when the reply used a
+ * UG voucher.
  */
 static bool fuse_qlease_reply_newer(const struct fuse_qlease *l,
 				    const struct fuse_quota_lease *ql)
 {
-	bool tsd_older = ql->tsd_seq < l->tsd_seq;
-	bool tsd_newer = ql->tsd_seq > l->tsd_seq;
+	bool tsd_older = ql->tsd_seq < l->tsd.seq;
+	bool tsd_newer = ql->tsd_seq > l->tsd.seq;
 	bool ug_used = !(ql->flags & FUSE_QLEASE_NO_UG);
-	bool ug_older = ug_used && ql->ug_seq < l->ug_seq;
-	bool ug_newer = ug_used && ql->ug_seq > l->ug_seq;
+	bool ug_older = ug_used && ql->ug_seq < l->ug.seq;
+	bool ug_newer = ug_used && ql->ug_seq > l->ug.seq;
 
 	return !tsd_older && !ug_older && (tsd_newer || ug_newer);
 }
 
-/*
- * Raise the voucher seqs @l holds to those of @ql; never move one back.
- * ug_seq is raised only when the reply used a UG voucher.
- */
-static void fuse_qlease_raise_seqs(struct fuse_qlease *l,
-				   const struct fuse_quota_lease *ql)
+static void fuse_qlease_half_reject(struct fuse_qlease_half *h)
 {
-	l->tsd_seq = max(l->tsd_seq, ql->tsd_seq);
-	if (!(ql->flags & FUSE_QLEASE_NO_UG))
-		l->ug_seq = max(l->ug_seq, ql->ug_seq);
+	h->rejected = true;
+	h->reject_until = jiffies + msecs_to_jiffies(qlease_reject_hold_ms);
+	h->deadline = jiffies;
+	h->ttl = 0;
 }
 
 /*
- * Install the state of lease part @ql in @l, whatever @l holds. Callers
- * order replies first: a new lease, fuse_qlease_reject_applies() for a
- * REJECTED part, and fuse_qlease_apply_renewal() for a renewal's reply.
- * Called with l->lock held.
+ * Apply one voucher's part of a reply to @h. @newer: the reply's voucher is
+ * newer than the one @h was decided from. A valid half takes only a newer
+ * reply, so a lock reply that was in flight across a renewal neither rejects
+ * it nor moves its deadline back. A rejection always applies to a half that is
+ * not valid. A grant revives such a half only with @revive, which is a
+ * renewal's reply, and never against a rejection within its hold time that it
+ * is not newer than. Returns whether @h changed.
  */
-static void fuse_qlease_set_reply(struct fuse_qlease *l,
-				   const struct fuse_quota_lease *ql)
+static bool fuse_qlease_half_apply(struct fuse_qlease_half *h, bool newer,
+				    bool rejected, unsigned long ttl,
+				    bool revive)
 {
-	unsigned long ttl = fuse_qlease_ttl(ql);
+	if (!newer && fuse_qlease_half_valid(h))
+		return false;
+	if (rejected) {
+		fuse_qlease_half_reject(h);
+		return true;
+	}
+	if (!fuse_qlease_half_valid(h) &&
+	    (!revive || (!newer && fuse_qlease_half_held(h))))
+		return false;
+	h->rejected = false;
+	h->deadline = jiffies + ttl;
+	h->ttl = ttl;
+	return true;
+}
+
+/*
+ * When to renew @l: half the smaller TTL, or the interval of a rejected UG, and
+ * not within 100 ms, so that no reply can cause a burst of renewals.
+ */
+static unsigned long fuse_qlease_next_renew(const struct fuse_qlease *l)
+{
+	unsigned long wait = fuse_qlease_half_left(&l->tsd) / 2;
+
+	if (l->ug.rejected)
+		wait = min(wait, fuse_qlease_reject_renew());
+	else if (fuse_qlease_half_valid(&l->ug))
+		wait = min(wait, fuse_qlease_half_left(&l->ug) / 2);
+	return jiffies + max(wait, msecs_to_jiffies(100));
+}
+
+/*
+ * Apply lease part @ql, which names @l, to its two halves, each ordered by the
+ * seq of its own voucher (RED-60216 D7). @revive_ug and @revive_tsd: a grant
+ * may revive that half; only a renewal does, and one that refreshed UG alone
+ * does not revive TSD. Returns whether a half changed. Called with l->lock
+ * held.
+ */
+static bool fuse_qlease_apply_part(struct fuse_qlease *l,
+				    const struct fuse_quota_lease *ql,
+				    bool revive_ug, bool revive_tsd)
+{
+	bool rejected = ql->flags & FUSE_QLEASE_REJECTED;
+	bool no_ug = ql->flags & FUSE_QLEASE_NO_UG;
+	bool tsd_newer = ql->tsd_seq > l->tsd.seq;
+	/* without a UG voucher both halves follow the TSD voucher */
+	bool ug_newer = no_ug ? tsd_newer : ql->ug_seq > l->ug.seq;
+	unsigned long ttl = fuse_qlease_ttl(ql->ttl_ms);
+	bool ug = false, tsd;
 
 	lockdep_assert_held(&l->lock);
 	write_seqcount_begin(&l->seq);
-	/* Never move a voucher seq backwards */
-	fuse_qlease_raise_seqs(l, ql);
-	if (ql->flags & FUSE_QLEASE_REJECTED) {
-		l->rejected = true;
-		l->reject_until = jiffies +
-				  msecs_to_jiffies(qlease_reject_hold_ms);
-		l->deadline = jiffies;
+	/* a negative TSD TTL reads as 0, not reported */
+	if (ql->tsd_ttl_ms > 0) {
+		l->split = true;
+		ug = fuse_qlease_half_apply(&l->ug, ug_newer, rejected, ttl,
+					     revive_ug);
+		tsd = fuse_qlease_half_apply(&l->tsd, tsd_newer, false,
+					      fuse_qlease_ttl(ql->tsd_ttl_ms),
+					      revive_tsd);
+	} else if (l->split && rejected) {
+		/* the TSD voucher is full; it says nothing about UG */
+		tsd = fuse_qlease_half_apply(&l->tsd, tsd_newer, true, 0,
+					      false);
 	} else {
-		l->rejected = false;
-		l->deadline = jiffies + ttl;
-		l->renew_at = jiffies + ttl / 2;
+		bool newer = fuse_qlease_reply_newer(l, ql);
+
+		l->split = false;
+		ug = fuse_qlease_half_apply(&l->ug, newer, rejected, ttl,
+					     revive_ug);
+		tsd = fuse_qlease_half_apply(&l->tsd, newer, rejected, ttl,
+					      revive_tsd);
 	}
+	/* Never move a voucher seq backwards */
+	if (tsd)
+		l->tsd.seq = max(l->tsd.seq, ql->tsd_seq);
+	if (ug && !no_ug)
+		l->ug.seq = max(l->ug.seq, ql->ug_seq);
 	write_seqcount_end(&l->seq);
+	return ug || tsd;
+}
+
+static void fuse_qlease_set_renew_at(struct fuse_qlease *l,
+				      unsigned long when)
+{
+	lockdep_assert_held(&l->lock);
+	write_seqcount_begin(&l->seq);
+	l->renew_at = when;
+	write_seqcount_end(&l->seq);
+}
+
+/*
+ * Apply lease part @ql, of a lock reply or a first admission, to a lease the
+ * mount already holds: it extends a valid half or rejects, never revives and
+ * never re-arms (D5). A half it shortened or rejected makes the renewal due
+ * sooner, so renew_at moves in, never out. fuse_qlease_kick() refuses until
+ * renew_at, and growth admitted before would stay unflushed that long.
+ * Returns whether a half changed. Called with l->lock held.
+ */
+static bool fuse_qlease_apply_reply(struct fuse_qlease *l,
+				     const struct fuse_quota_lease *ql)
+{
+	bool changed = fuse_qlease_apply_part(l, ql, false, false);
+	unsigned long when;
+
+	if (changed) {
+		when = fuse_qlease_next_renew(l);
+		if (time_before(when, l->renew_at))
+			fuse_qlease_set_renew_at(l, when);
+	}
+	return changed;
 }
 
 /*
@@ -573,32 +740,15 @@ static int fuse_qlease_reply_error(int32_t error)
 }
 
 /*
- * Whether a REJECTED lease part may be applied to @l. A rejection that is
- * not newer (fuse_qlease_reply_newer()) than the reply that last renewed a
- * valid lease is stale, or decided from vouchers of mixed ages: a lock reply
- * that was in flight across a renewal must not reject the renewed lease,
- * and a renewal's reply must not reject a lease that a newer lock reply
- * extended.
- */
-static bool fuse_qlease_reject_applies(struct fuse_qlease *l,
-					const struct fuse_quota_lease *ql)
-{
-	lockdep_assert_held(&l->lock);
-	return fuse_qlease_reply_newer(l, ql) || l->rejected ||
-	       fuse_qlease_expired(l);
-}
-
-/*
  * Step 3: apply the lease part of a write lock reply, or of the reply to a
  * first-admission FUSE_QUOTA_ADMIT, which has the same rules.
  * @wanted: the write found no valid lease at its grant check, so the reply
  * is its first admission. Returns 0 when the write may go ahead, -EDQUOT
- * while the lease is rejected, FUSE_QLEASE_RESTART when the write must
- * check its lease again (the lease linked is expired or being renewed), or
- * another error. A wanted part with no
- * lease maps its error as fuse_qlease_reply_error() does, so it never
- * returns -ENOSYS or a positive value. A REJECTED part older than the last
- * renewal of a valid lease is ignored (fuse_qlease_reject_applies()).
+ * while TSD is rejected, FUSE_QLEASE_RESTART when the write must check its
+ * lease again (the lease linked is expired or being renewed, or UG is
+ * rejected, which stops an extending write only), or another error. A wanted
+ * part with no lease maps its error as fuse_qlease_reply_error() does, so it
+ * never returns -ENOSYS or a positive value.
  */
 int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 		       bool wanted)
@@ -664,8 +814,7 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 			spin_unlock(&fc->qlease_lock);
 			if (l) {
 				spin_lock(&l->lock);
-				if (fuse_qlease_reject_applies(l, ql))
-					fuse_qlease_set_reply(l, ql);
+				fuse_qlease_apply_reply(l, ql);
 				spin_unlock(&l->lock);
 				fuse_qlease_put(l);
 			}
@@ -687,14 +836,20 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 		refcount_set(&l->ref, 1);	/* dropped below once linked */
 		/* nobody sees it before hash_add(); the lock is for lockdep */
 		spin_lock(&l->lock);
-		fuse_qlease_set_reply(l, ql);
+		l->ug.deadline = jiffies;	/* expired: the part revives it */
+		l->tsd.deadline = jiffies;
+		fuse_qlease_apply_part(l, ql, true, true);
+		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
 		spin_unlock(&l->lock);
 		hash_add(fc->qlease_hash, &l->hnode, l->lease_id);
 		fuse_qlease_link(fi, l);
 		spin_lock(&l->lock);
-		fuse_qlease_arm(l, l->rejected ? l->reject_until : l->renew_at);
-		if (l->rejected)
+		fuse_qlease_arm(l, l->tsd.rejected ? l->tsd.reject_until :
+						      l->renew_at);
+		if (l->tsd.rejected)
 			ret = -EDQUOT;
+		else if (l->ug.rejected)
+			ret = FUSE_QLEASE_RESTART;
 		trace_fuse_qlease_install(l);
 		spin_unlock(&l->lock);
 		refcount_dec(&l->ref);		/* link and work hold it now */
@@ -713,25 +868,17 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 	spin_unlock(&fc->qlease_lock);
 
 	spin_lock(&l->lock);
-	if (ql->flags & FUSE_QLEASE_REJECTED) {
-		if (fuse_qlease_reject_applies(l, ql))
-			fuse_qlease_set_reply(l, ql);
-	} else if (!l->rejected && !fuse_qlease_expired(l) &&
-		   fuse_qlease_reply_newer(l, ql)) {
-		/* Extend a valid lease; never revive, never re-arm (D5) */
-		write_seqcount_begin(&l->seq);
-		fuse_qlease_raise_seqs(l, ql);
-		l->deadline = jiffies + fuse_qlease_ttl(ql);
-		write_seqcount_end(&l->seq);
+	if (fuse_qlease_apply_reply(l, ql) &&
+	    !(ql->flags & FUSE_QLEASE_REJECTED))
 		trace_fuse_qlease_extend(l);
-	}
 
-	if (fuse_qlease_rejected_now(l))
+	if (fuse_qlease_half_held(&l->tsd))
 		ret = -EDQUOT;
-	else if (wanted && (fuse_qlease_expired(l) || l->renewing))
+	else if (fuse_qlease_half_held(&l->ug))
+		ret = FUSE_QLEASE_RESTART;	/* the check knows the write */
+	else if (wanted && (!fuse_qlease_half_valid(&l->tsd) ||
+			    !fuse_qlease_half_valid(&l->ug) || l->renewing))
 		ret = FUSE_QLEASE_RESTART;
-	else if (wanted && l->rejected)
-		ret = FUSE_QLEASE_RESTART;	/* hold time passed: renew */
 	spin_unlock(&l->lock);
 	fuse_qlease_put(l);
 out:
@@ -744,37 +891,49 @@ out:
 /**
  * fuse_qlease_check - the lease rules at the grant check of a write
  * @inode: the inode written, on a quota enabled session
+ * @overwrite: the write ends at or below i_size, or is a shared mmap store:
+ *	the TSD half alone decides it (RED-60216 D1)
  * @lp: where to return the lease to renew, with a reference the caller
- *	puts with fuse_qlease_put(); NULL to take none
+ *	puts with fuse_qlease_put(); NULL when the caller sends no further
+ *	lease request: a rejected lease then fails the write whether or not its
+ *	hold time passed
  *
  * Called by fuse_get_dlm_lock() for a buffered write or a store fault,
  * with the range lock LOCKED when the caller passed one, before the grant
- * decides whether a request goes out. Sends nothing, never sleeps and takes
- * no lock: fi->qlease is read under RCU and the lease state with a seqcount
- * loop. Only the renew case takes a reference, with refcount_inc_not_zero();
- * a lease whose last reference is gone is treated as no lease.
+ * decides whether a request goes out. Sends nothing and never sleeps:
+ * fi->qlease is read under RCU and the lease state with a seqcount loop. Only
+ * the renew case returns a reference, taken with refcount_inc_not_zero(); a
+ * lease whose last reference is gone is treated as no lease. l->lock is taken
+ * only to queue the background renewal of an expired or rejected UG half
+ * (fuse_qlease_kick()).
  *
  * Return: 0 when the lease is valid (it is marked used), -EDQUOT while it
  * is rejected within its hold time, FUSE_QLEASE_NONE when the inode has
  * no lease or its owner changed, or FUSE_QLEASE_RENEW when the lease
  * expired or its hold time passed.
  */
-int fuse_qlease_check(struct inode *inode, struct fuse_qlease **lp)
+int fuse_qlease_check(struct inode *inode, bool overwrite,
+		       struct fuse_qlease **lp)
 {
 	struct fuse_inode *fi = get_fuse_inode(inode);
 	struct fuse_qlease *l;
 	int ret;
 
 	rcu_read_lock();
-	switch (fuse_qlease_state_rcu(fi, &l, true)) {
+	switch (fuse_qlease_state_rcu(fi, &l, overwrite, true)) {
 	case FUSE_QLEASE_ST_VALID:
 		ret = 0;
 		break;
 	case FUSE_QLEASE_ST_REJECTED:
 		ret = -EDQUOT;
 		break;
-	case FUSE_QLEASE_ST_RENEW:
-		/* Expired, or rejected past its hold time: renew */
+	case FUSE_QLEASE_ST_REJECT_OLD:
+		if (!lp) {
+			ret = -EDQUOT;
+			break;
+		}
+		fallthrough;
+	case FUSE_QLEASE_ST_EXPIRED:
 		ret = FUSE_QLEASE_RENEW;
 		if (!lp)
 			break;
@@ -927,46 +1086,22 @@ out:
 }
 
 /*
- * Apply the admit reply of a renewal of @l, with the ordering rules of
- * fuse_qlease_apply(). Lock replies and first-admission admits are not
- * serialized with the renewal, so a reply built after the renewal's may
- * have been applied while it was in flight. Called with l->lock held.
- *
- * A REJECTED part is applied only when fuse_qlease_reject_applies(): it
- * never rejects a lease that a newer reply renewed. A granted part installs
- * its deadline and renew_at when it is newer than the installed state
- * (fuse_qlease_reply_newer()), or when the lease is not valid (expired, or
- * rejected past its hold time): that revives the lease, which only a
- * renewal may do.
- *
- * Otherwise the newer state is kept: a newer rejection within its hold time
- * stays, and a valid lease keeps the deadline a newer lock reply gave it.
- * The renewal still counts for that valid lease (its flush ran and redfsd
- * admitted it), so renew_at moves to half the time left.
- *
- * Afterwards the lease is either valid or rejected. Called with l->lock
- * held.
+ * The FUSE_QADMIT_* flags of a renewal sent now: UG alone while the TSD time
+ * left covers the next UG period (RED-60216 D4), which is the granted UG TTL,
+ * or the renewal interval while UG is rejected.
  */
-static void fuse_qlease_apply_renewal(struct fuse_qlease *l,
-				       const struct fuse_quota_lease *ql)
+static uint32_t fuse_qlease_renew_flags(struct fuse_qlease *l)
 {
-	bool install;
+	uint32_t flags = FUSE_QADMIT_RENEW;
+	unsigned long period;
 
-	lockdep_assert_held(&l->lock);
-	if (ql->flags & FUSE_QLEASE_REJECTED)
-		install = fuse_qlease_reject_applies(l, ql);
-	else
-		install = fuse_qlease_reply_newer(l, ql) ||
-			  ((l->rejected || fuse_qlease_expired(l)) &&
-			   !fuse_qlease_rejected_now(l));
-	if (install) {
-		fuse_qlease_set_reply(l, ql);
-	} else if (!l->rejected) {
-		write_seqcount_begin(&l->seq);
-		l->renew_at = jiffies + (l->deadline - jiffies) / 2;
-		write_seqcount_end(&l->seq);
-	}
-	trace_fuse_qlease_renew_reply(l, ql, install);
+	spin_lock(&l->lock);
+	period = l->ug.rejected ? fuse_qlease_reject_renew() : l->ug.ttl;
+	if (l->split && fuse_qlease_half_valid(&l->tsd) &&
+	    fuse_qlease_half_left(&l->tsd) >= period)
+		flags |= FUSE_QADMIT_UG_ONLY;
+	spin_unlock(&l->lock);
+	return flags;
 }
 
 /*
@@ -976,21 +1111,25 @@ static void fuse_qlease_apply_renewal(struct fuse_qlease *l,
  * FUSE_QLEASE_WAITED; a background caller returns 0 and leaves it to the
  * renewer.
  *
- * The reply is applied by fuse_qlease_apply_renewal(), under the voucher
- * seq ordering of a lock reply (fuse_qlease_reply_newer()): a reply that is
- * not newer than one applied while the renewal was in flight neither moves
- * the deadline back nor rejects a valid lease.
- * The work is armed, and the result chosen, from the resulting lease state:
- * renew_at for a valid lease, reject_until for a rejected one. A -EDQUOT
- * request error carries no voucher seqs and always moves the lease to
- * REJECTED.
+ * Lock replies and first-admission admits are not serialized with the
+ * renewal, so a reply built after the renewal's may have been applied while it
+ * was in flight: fuse_qlease_apply_part() orders each half by its voucher
+ * seq. The work is armed, and the result chosen, from the resulting lease
+ * state. A -EDQUOT request error carries no voucher seqs and always rejects
+ * both halves.
  *
- * Returns 0 (the lease is valid after the reply, or the reply carried
- * QUOTA_OFF and the lease was left unchanged and unarmed),
- * FUSE_QLEASE_WAITED (another renewer finished), FUSE_QLEASE_RESTART (@via
- * changed owner and was unlinked), -EDQUOT (the lease is rejected after the
- * reply, or the request failed with -EDQUOT), -ERESTARTSYS or the request
- * error.
+ * Returns 0 (TSD is not rejected after the reply, or the reply carried
+ * QUOTA_OFF and the lease was left unchanged and unarmed; UG may be rejected,
+ * which the caller's next check finds), FUSE_QLEASE_WAITED (another renewer
+ * finished), FUSE_QLEASE_RESTART (@via changed owner and was unlinked, or TSD
+ * expired while a renewal of UG alone was in flight), -EDQUOT (TSD is rejected
+ * after the reply, or the request failed with -EDQUOT), -ERESTARTSYS or the
+ * request error.
+ *
+ * Only a renewal that carried FUSE_QADMIT_UG_ONLY returns RESTART for an
+ * expired TSD. One that refreshed both returns 0 even when the TTL it was
+ * granted has already run out (qlease_max_ttl_ms=0): asking until it has not
+ * could repeat for ever. fuse_get_dlm_lock() asks once more at most.
  *
  * A foreground renewer calls this from the grant check of a write or a store
  * fault, with its range lock in INIT. The admit carries FUSE_QADMIT_RENEW
@@ -1005,6 +1144,7 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	struct fuse_conn *fc = l->fc;
 	struct fuse_qlease_iputs *batch;
 	struct fuse_quota_lease ql;
+	uint32_t flags;
 	int err;
 
 	spin_lock(&l->lock);
@@ -1023,8 +1163,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	spin_unlock(&l->lock);
 
 	batch = fuse_qlease_flush(l);
-	err = fuse_qlease_send_admit(via, &ql, background,
-				      FUSE_QADMIT_RENEW);
+	flags = fuse_qlease_renew_flags(l);
+	err = fuse_qlease_send_admit(via, &ql, background, flags);
 	/*
 	 * A dedicated admit never answers lease_id 0 without an error or
 	 * QUOTA_OFF, and a granted lease always has a TTL.
@@ -1033,7 +1173,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	    (!ql.lease_id ||
 	     (!(ql.flags & FUSE_QLEASE_REJECTED) && ql.ttl_ms <= 0)))
 		err = -EIO;
-	trace_fuse_qlease_renew(l, background, err, err ? 0 : ql.flags);
+	trace_fuse_qlease_renew(l, background, flags & FUSE_QADMIT_UG_ONLY,
+				 err, err ? 0 : ql.flags);
 
 	if (!err && !(ql.flags & FUSE_QLEASE_QUOTA_OFF) &&
 	    ql.lease_id != l->lease_id) {
@@ -1064,33 +1205,43 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	} else if (err == FUSE_QLEASE_RESTART) {
 		/* via was unlinked above */
 	} else if (!err) {
-		fuse_qlease_apply_renewal(l, &ql);
+		bool changed = fuse_qlease_apply_part(l, &ql, true,
+				!(flags & FUSE_QADMIT_UG_ONLY));
+
+		trace_fuse_qlease_renew_reply(l, &ql, changed);
+		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
 		/* arm and answer from the resulting state, not the reply */
-		if (l->rejected) {
-			fuse_qlease_arm(l, l->reject_until);
+		if (l->tsd.rejected) {
+			fuse_qlease_arm(l, l->tsd.reject_until);
 			err = -EDQUOT;
 		} else {
 			fuse_qlease_arm(l, l->renew_at);
+			/* not after a full renewal, see above */
+			if ((flags & FUSE_QADMIT_UG_ONLY) &&
+			    fuse_qlease_half_expired(&l->tsd))
+				err = FUSE_QLEASE_RESTART;
 		}
 	} else if (err == -EDQUOT) {
 		/*
-		 * No lease part, so no voucher seqs to order it by. It answers
-		 * the newest request this renewer sent, after a voucher
-		 * refresh, and a rejection only shortens admission: apply it.
+		 * No lease part, so no voucher seqs to order it by, and nothing
+		 * tells which voucher is full. It answers the newest request
+		 * this renewer sent, after a voucher refresh, and a rejection
+		 * only shortens admission: apply it to both halves.
 		 */
 		write_seqcount_begin(&l->seq);
-		l->rejected = true;
-		l->reject_until = jiffies +
-				  msecs_to_jiffies(qlease_reject_hold_ms);
+		fuse_qlease_half_reject(&l->ug);
+		fuse_qlease_half_reject(&l->tsd);
 		write_seqcount_end(&l->seq);
-		fuse_qlease_arm(l, l->reject_until);
+		fuse_qlease_arm(l, l->tsd.reject_until);
 	} else {
 		/*
-		 * Any other error leaves the lease to expire. A background
-		 * renewal that found this one in flight queued nothing, so
-		 * arm the work for the expired path (unmap).
+		 * Any other error leaves the halves to expire, and the work
+		 * armed for the TSD deadline (unmap). Overwrites admitted
+		 * after UG expired queue it sooner, see fuse_qlease_kick().
 		 */
-		fuse_qlease_arm(l, l->deadline);
+		fuse_qlease_set_renew_at(l, jiffies +
+			msecs_to_jiffies(max(qlease_reject_hold_ms, 100U)));
+		fuse_qlease_arm(l, l->tsd.deadline);
 	}
 	write_seqcount_begin(&l->seq);
 	WRITE_ONCE(l->renewing, false);
@@ -1190,8 +1341,11 @@ static void fuse_qlease_unmap_work(struct work_struct *work)
 }
 
 /*
- * Fires at renew_at after a renewal or install, at the deadline of an idle
- * lease, or at reject_until. Holds the queued work's reference. A lease with
+ * Fires at renew_at after a renewal or install, at the TSD deadline of an idle
+ * lease, at reject_until while TSD is rejected, or when an overwrite queued it
+ * (fuse_qlease_kick()). Holds the queued work's reference. While TSD is valid
+ * a used lease is renewed, also with UG expired or rejected. Pages are
+ * unmapped only once TSD is expired or rejected (RED-60216 D9). A lease with
  * no linked inode is left alone: none is left to renew or unmap, and the
  * superblock may be gone.
  */
@@ -1200,7 +1354,7 @@ static void fuse_qlease_work(struct work_struct *work)
 	struct fuse_qlease *l = container_of(to_delayed_work(work),
 					      struct fuse_qlease, work);
 	struct fuse_conn *fc = l->fc;
-	bool renew, expired;
+	bool valid;
 	int tries;
 
 	if (!READ_ONCE(fc->connected))
@@ -1218,11 +1372,10 @@ static void fuse_qlease_work(struct work_struct *work)
 		spin_unlock(&fc->qlease_lock);
 		goto out;
 	}
-	expired = fuse_qlease_expired(l);
-	renew = READ_ONCE(l->used) && !expired && !l->rejected;
-	if (!renew && !expired && !l->rejected) {
+	valid = fuse_qlease_half_valid(&l->tsd);
+	if (valid && !READ_ONCE(l->used)) {
 		/* idle, or the deadline moved by a lock reply: wait for it */
-		fuse_qlease_arm(l, l->deadline);
+		fuse_qlease_arm(l, l->tsd.deadline);
 		spin_unlock(&l->lock);
 		spin_unlock(&fc->qlease_lock);
 		goto out;
@@ -1230,7 +1383,7 @@ static void fuse_qlease_work(struct work_struct *work)
 	spin_unlock(&l->lock);
 	spin_unlock(&fc->qlease_lock);
 
-	for (tries = 0; renew && tries < 4; tries++) {
+	for (tries = 0; valid && tries < 4; tries++) {
 		struct inode *via = fuse_qlease_pick_inode(l);
 		int err;
 
@@ -1238,14 +1391,24 @@ static void fuse_qlease_work(struct work_struct *work)
 			break;
 		err = fuse_qlease_renew(l, via, true);
 		iput(via);
-		if (err != FUSE_QLEASE_RESTART) {
-			if (!err)
-				goto out;
+		if (!err)
+			goto out;
+		if (err != FUSE_QLEASE_RESTART)
 			break;
-		}
 	}
 
-	/* Idle and expired, rejected, or the renewal failed */
+	if (valid) {
+		/* The renewal failed: TSD may still be valid, wait for it */
+		spin_lock(&l->lock);
+		valid = fuse_qlease_half_valid(&l->tsd);
+		if (valid)
+			fuse_qlease_arm(l, l->tsd.deadline);
+		spin_unlock(&l->lock);
+		if (valid)
+			goto out;
+	}
+
+	/* TSD is expired or rejected */
 	trace_fuse_qlease_expire(l);
 	fuse_qlease_unmap_linked(l);
 out:
@@ -1309,7 +1472,7 @@ void fuse_qlease_mark_clear(struct fuse_inode *fi)
  * fault is meant to meet it, which comes right back; a mark nobody took
  * (the task was killed, the range unmapped) must not hit an unrelated
  * store later, so one older than a second is dropped. An -EDQUOT mark
- * counts only while the lease is still rejected. Taking a mark, used or
+ * counts only while TSD is still rejected. Taking a mark, used or
  * not, ends its episode: the next error starts a new retry window. No
  * mmap state means no mark.
  */
@@ -1336,7 +1499,7 @@ bool fuse_qlease_take_mark(struct fuse_inode *fi)
 		struct fuse_qlease_snap snap;
 
 		fuse_qlease_snapshot(l, &snap);
-		if (!snap.rejected)
+		if (!snap.tsd.rejected)
 			err = 0;
 	}
 	rcu_read_unlock();
@@ -1397,7 +1560,7 @@ static bool fuse_qlease_take_admitted(struct fuse_inode *fi)
 /*
  * The writeback-cache page_mkwrite, under mmap_lock (or the per-VMA lock),
  * after the WRITE grant was verified, with the folio not locked yet. Never
- * sends and takes no lease lock: with a valid lease the page may be dirtied;
+ * sends or waits: with a lease whose TSD half is valid the page may be dirtied;
  * otherwise the page is unmapped here, so that the store refaults through
  * fuse_filemap_fault(), which admits with mmap_lock dropped. The unmap may
  * sleep on i_mmap_rwsem, which nests inside mmap_lock as in any fault, and
