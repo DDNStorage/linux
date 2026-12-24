@@ -71,8 +71,8 @@ struct fuse_qlease_half {
  * fc->qlease_lock protects the hash (hnode) and the inode links: fi->qlease,
  * fi->qlease_node, fi->qlease_uid/gid and l->inodes. Nothing else.
  *
- * l->lock protects the lease state: ug, tsd, split, renew_at, renewing, dying,
- * the reset of used, and the arming of the work.
+ * l->lock protects the lease state: ug, tsd, split, renew_at, flushed_all_at,
+ * flush_period, renewing, dying, the reset of used, and the arming of the work.
  * Every change of ug, tsd or renew_at is made in a
  * write_seqcount_begin(&l->seq) section under l->lock, so the write fast
  * path (fuse_qlease_check(), fuse_qlease_valid()) reads them with a
@@ -107,6 +107,8 @@ struct fuse_qlease {
 	struct fuse_qlease_half ug;		/* user, group, logical dataset */
 	struct fuse_qlease_half tsd;		/* physical limits */
 	unsigned long		renew_at;	/* jiffies, half the smaller TTL */
+	unsigned long		flushed_all_at;	/* jiffies, last full flush */
+	unsigned long		flush_period;	/* jiffies, granted TSD TTL */
 	bool			split;		/* redfsd reports a TSD TTL */
 	bool			used;		/* admitted a write since renewal */
 	bool			renewing;
