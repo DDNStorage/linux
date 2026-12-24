@@ -697,6 +697,19 @@ static void fuse_qlease_set_renew_at(struct fuse_qlease *l,
 }
 
 /*
+ * The period of the full flush follows the TSD TTL granted at the install and
+ * by a renewal that refreshed TSD. Any other reply carries what is left of a
+ * voucher, which would shorten it. Called with l->lock held.
+ */
+static void fuse_qlease_set_flush_period(struct fuse_qlease *l,
+					  const struct fuse_quota_lease *ql)
+{
+	lockdep_assert_held(&l->lock);
+	if (ql->tsd_ttl_ms > 0)
+		l->flush_period = fuse_qlease_ttl(ql->tsd_ttl_ms);
+}
+
+/*
  * Apply lease part @ql, of a lock reply or a first admission, to a lease the
  * mount already holds: it extends a valid half or rejects, never revives and
  * never re-arms (D5). A half it shortened or rejected makes the renewal due
@@ -838,7 +851,9 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 		spin_lock(&l->lock);
 		l->ug.deadline = jiffies;	/* expired: the part revives it */
 		l->tsd.deadline = jiffies;
+		l->flushed_all_at = jiffies;
 		fuse_qlease_apply_part(l, ql, true, true);
+		fuse_qlease_set_flush_period(l, ql);
 		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
 		spin_unlock(&l->lock);
 		hash_add(fc->qlease_hash, &l->hnode, l->lease_id);
@@ -1029,12 +1044,43 @@ static void fuse_qlease_iput_work(struct work_struct *work)
 		fuse_qlease_put_inodes(b);
 }
 
+/* Whether a renewal flushes dirty inode @fi; @all: every one of them */
+static bool fuse_qlease_flush_wanted(struct fuse_inode *fi, bool all)
+{
+	return all || test_bit(FUSE_I_QLEASE_EXTENDED, &fi->state) ||
+	       test_bit(FUSE_I_QLEASE_FLUSH_RETRY, &fi->state);
+}
+
 /*
- * Start writeback of the linked inodes whose mapping is tagged dirty (D6).
- * Never waits for it. The caller holds a reference on @l. A foreground
- * renewer also holds its inode lock (a fault holds none) with its range lock
- * in INIT, and a fault without FAULT_FLAG_ALLOW_RETRY holds mmap_lock:
- * writeback takes none of them.
+ * Start writeback of the linked inodes whose mapping is tagged dirty (D6):
+ * those extended since their last flush, or all of them once half the granted
+ * TSD TTL passed since that was last done (RED-60216 D2). Never waits for it.
+ * The caller holds a reference on @l. A foreground renewer also holds its inode
+ * lock (a fault holds none) with its range lock in INIT, and a fault without
+ * FAULT_FLAG_ALLOW_RETRY holds mmap_lock: writeback takes none of them.
+ *
+ * A full flush is over once every dirty inode was tried. One it did not start,
+ * because the connection was congested or more were dirty than were counted,
+ * gets FUSE_I_QLEASE_FLUSH_RETRY and is flushed by the next renewal, an
+ * extended one keeping FUSE_I_QLEASE_EXTENDED too. Only a failed allocation,
+ * where nothing was tried, leaves the flush due. A retry skipped by congestion
+ * stays marked, one that started is not repeated.
+ *
+ * WB_SYNC_NONE writeback skips a dirty folio that is under writeback, which
+ * may hold an extension. So an inode flushed for FUSE_I_QLEASE_EXTENDED while
+ * its mapping is tagged writeback gets FUSE_I_QLEASE_FLUSH_RETRY too and is
+ * flushed by the next renewal as well, once: a retry does not set it again. One
+ * is enough.
+ * A skip loses the extension only to a writeback that started before the
+ * extension dirtied the folio, since a later one carries it. Once that one
+ * ended, the next renewal finds the folio clean, or writes it, or meets a later
+ * writeback. The exception is a writeback that lasts until the next renewal:
+ * the growth then waits for the next full flush.
+ *
+ * The tag is sampled after the bits are cleared. A writeback that does not
+ * carry an extension whose bit was seen started before the extension dirtied
+ * the folio; if it still runs when filemap_flush() gets there, it ran at the
+ * sample too. Sampled before the clear, it could start in between.
  *
  * Returns the inode references taken, or NULL. They are not dropped here:
  * the last one of an unlinked inode evicts it, which waits for the writeback
@@ -1046,27 +1092,46 @@ static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l)
 	struct fuse_conn *fc = l->fc;
 	struct fuse_qlease_iputs *batch = NULL;
 	struct fuse_inode *fi;
-	unsigned int n = 0, cap = 0, i;
+	unsigned int n = 0, cap = 0, left = 0, i;
+	unsigned long now = jiffies;
+	bool all, tried = false;
+
+	spin_lock(&l->lock);
+	all = !l->split ||
+	      !time_before(now, l->flushed_all_at + l->flush_period / 2);
+	spin_unlock(&l->lock);
 
 	spin_lock(&fc->qlease_lock);
-	list_for_each_entry(fi, &l->inodes, qlease_node)
-		if (mapping_tagged(fi->inode.i_mapping, PAGECACHE_TAG_DIRTY))
+	list_for_each_entry(fi, &l->inodes, qlease_node) {
+		if (!mapping_tagged(fi->inode.i_mapping, PAGECACHE_TAG_DIRTY))
+			continue;
+		if (fuse_qlease_flush_wanted(fi, all))
 			cap++;
+		else
+			left++;
+	}
 	spin_unlock(&fc->qlease_lock);
-	if (!cap)
+	if (!cap) {
+		tried = true;
 		goto out;
+	}
 	batch = kvmalloc(struct_size(batch, inodes, cap), GFP_KERNEL);
 	if (!batch)
 		goto out;
 
+	tried = true;
 	spin_lock(&fc->qlease_lock);
 	list_for_each_entry(fi, &l->inodes, qlease_node) {
 		struct inode *inode = &fi->inode;
 
-		if (n == cap)
-			break;
-		if (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY))
+		if (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+		    !fuse_qlease_flush_wanted(fi, all))
 			continue;
+		/* more are wanted than were counted: the next renewal's */
+		if (n == cap) {
+			set_bit(FUSE_I_QLEASE_FLUSH_RETRY, &fi->state);
+			continue;
+		}
 		inode = igrab(inode);	/* NULL while being evicted */
 		if (inode)
 			batch->inodes[n++] = inode;
@@ -1074,14 +1139,41 @@ static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l)
 	spin_unlock(&fc->qlease_lock);
 	batch->n = n;
 
-	for (i = 0; i < n; i++)
-		filemap_flush(batch->inodes[i]->i_mapping); /* WB_SYNC_NONE */
+	for (i = 0; i < n; i++) {
+		struct address_space *mapping = batch->inodes[i]->i_mapping;
+		bool extended, retry, wb;
+
+		fi = get_fuse_inode(batch->inodes[i]);
+		clear_bit(FUSE_I_WB_SKIPPED, &fi->state);
+		/* full barrier: an extension from here on is flushed next time */
+		extended = test_and_clear_bit(FUSE_I_QLEASE_EXTENDED,
+					      &fi->state);
+		retry = test_and_clear_bit(FUSE_I_QLEASE_FLUSH_RETRY,
+					   &fi->state);
+		/* after the clears, see above */
+		wb = mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK);
+		filemap_flush(mapping);	/* WB_SYNC_NONE */
+		if (test_bit(FUSE_I_WB_SKIPPED, &fi->state)) {
+			/* congested, nothing was started */
+			if (all || retry)
+				set_bit(FUSE_I_QLEASE_FLUSH_RETRY, &fi->state);
+			if (extended)
+				set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+		} else if (extended && wb) {
+			set_bit(FUSE_I_QLEASE_FLUSH_RETRY, &fi->state);
+		}
+	}
 	if (!n) {
 		kvfree(batch);
 		batch = NULL;
 	}
 out:
-	trace_fuse_qlease_flush(l, n);
+	if (all && tried) {
+		spin_lock(&l->lock);
+		l->flushed_all_at = now;
+		spin_unlock(&l->lock);
+	}
+	trace_fuse_qlease_flush(l, n, left, all);
 	return batch;
 }
 
@@ -1208,6 +1300,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 		bool changed = fuse_qlease_apply_part(l, &ql, true,
 				!(flags & FUSE_QADMIT_UG_ONLY));
 
+		if (!(flags & FUSE_QADMIT_UG_ONLY))
+			fuse_qlease_set_flush_period(l, &ql);
 		trace_fuse_qlease_renew_reply(l, &ql, changed);
 		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
 		/* arm and answer from the resulting state, not the reply */

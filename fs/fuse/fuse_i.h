@@ -448,6 +448,20 @@ enum {
 	 */
 	FUSE_I_FORCE_DIO,
 	/*
+	 * A buffered write raised i_size and its pages were not flushed by a
+	 * quota lease renewal yet, so the growth may be uncharged. Set after
+	 * the pages are dirty, cleared before a renewal starts writeback.
+	 */
+	FUSE_I_QLEASE_EXTENDED,
+	/*
+	 * The next renewal flushes the inode if it is dirty: a full flush did
+	 * not start it, or the flush of an extension may have skipped a folio
+	 * under writeback. See fuse_qlease_flush().
+	 */
+	FUSE_I_QLEASE_FLUSH_RETRY,
+	/* fuse_writepages() started nothing, the connection was congested */
+	FUSE_I_WB_SKIPPED,
+	/*
 	 * Has had a shared writable mapping.  Only such a mapping can leave
 	 * bytes past EOF in the last folio, so under DLM fuse_zero_eof_gap()
 	 * zeroes them only when this is set.  Set in fuse_file_mmap() and
