@@ -640,8 +640,8 @@ static unsigned long fuse_qlease_next_renew(const struct fuse_qlease *l)
  * Apply lease part @ql, which names @l, to its two halves, each ordered by the
  * seq of its own voucher (RED-60216 D7). @revive_ug and @revive_tsd: a grant
  * may revive that half; only a renewal does, and one that refreshed UG alone
- * does not revive TSD. Returns whether a half changed. Called with l->lock
- * held.
+ * revives TSD only from a newer voucher. Returns whether a half changed. Called
+ * with l->lock held.
  */
 static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 				    const struct fuse_quota_lease *ql,
@@ -1214,9 +1214,9 @@ static uint32_t fuse_qlease_renew_flags(struct fuse_qlease *l)
  * QUOTA_OFF and the lease was left unchanged and unarmed; UG may be rejected,
  * which the caller's next check finds), FUSE_QLEASE_WAITED (another renewer
  * finished), FUSE_QLEASE_RESTART (@via changed owner and was unlinked, or TSD
- * expired while a renewal of UG alone was in flight), -EDQUOT (TSD is rejected
- * after the reply, or the request failed with -EDQUOT), -ERESTARTSYS or the
- * request error.
+ * expired while a renewal of UG alone was in flight and its reply carried no
+ * newer TSD voucher), -EDQUOT (TSD is rejected after the reply, or the request
+ * failed with -EDQUOT), -ERESTARTSYS or the request error.
  *
  * Only a renewal that carried FUSE_QADMIT_UG_ONLY returns RESTART for an
  * expired TSD. One that refreshed both returns 0 even when the TTL it was
@@ -1297,8 +1297,14 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	} else if (err == FUSE_QLEASE_RESTART) {
 		/* via was unlinked above */
 	} else if (!err) {
-		bool changed = fuse_qlease_apply_part(l, &ql, true,
-				!(flags & FUSE_QADMIT_UG_ONLY));
+		/*
+		 * TSD may have expired while a renewal of UG alone was in
+		 * flight. Its reply carries what is left of redfsd's TSD
+		 * voucher: a newer one than ours revives the half.
+		 */
+		bool revive_tsd = !(flags & FUSE_QADMIT_UG_ONLY) ||
+				  ql.tsd_seq > l->tsd.seq;
+		bool changed = fuse_qlease_apply_part(l, &ql, true, revive_tsd);
 
 		if (!(flags & FUSE_QADMIT_UG_ONLY))
 			fuse_qlease_set_flush_period(l, &ql);
