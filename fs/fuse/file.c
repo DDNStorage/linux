@@ -2272,6 +2272,17 @@ static ssize_t fuse_cache_perform_write(struct kiocb *iocb,
 		ret = direct_write_fallback(iocb, from, ret,
 					    generic_perform_write(iocb, from));
 	} else {
+		struct inode *inode = file_inode(iocb->ki_filp);
+
+		/*
+		 * Also before the copy, so that a renewal during a long write
+		 * flushes what it dirtied so far.
+		 */
+		if (get_fuse_conn(inode)->quota_lease &&
+		    iocb->ki_pos + iov_iter_count(from) > size_before)
+			set_bit(FUSE_I_QLEASE_EXTENDED,
+				&get_fuse_inode(inode)->state);
+
 		ret = generic_perform_write(iocb, from);
 	}
 
