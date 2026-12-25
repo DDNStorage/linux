@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pagemap.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 
 static unsigned int qlease_reject_hold_ms = 1000;
@@ -688,6 +689,23 @@ static unsigned long fuse_qlease_next_renew(const struct fuse_qlease *l)
 }
 
 /*
+ * Move the renewal time @when up to an eighth of the wait forward, but not
+ * within 100 ms. Leases that share a TSD voucher renew at half of its time left,
+ * which halves the gap between two of them each time. Without this they end up
+ * renewing together and queue for the voucher refresh in redfsd.
+ */
+static unsigned long fuse_qlease_spread_renew(unsigned long when)
+{
+	unsigned long now = jiffies, wait;
+
+	if (!time_after(when, now))
+		return when;
+	wait = when - now;
+	return now + max(wait - get_random_u32_below(wait / 8 + 1),
+			 min(wait, msecs_to_jiffies(100)));
+}
+
+/*
  * Apply lease part @ql, which names @l, to its two halves, each ordered by the
  * seq of its own voucher (RED-60216 D7). @revive_ug and @revive_tsd: a grant
  * may revive that half; only a renewal does, and one that refreshed UG alone
@@ -775,7 +793,8 @@ static bool fuse_qlease_apply_reply(struct fuse_qlease *l,
 	if (changed) {
 		when = fuse_qlease_next_renew(l);
 		if (time_before(when, l->renew_at))
-			fuse_qlease_set_renew_at(l, when);
+			fuse_qlease_set_renew_at(l,
+						 fuse_qlease_spread_renew(when));
 	}
 	return changed;
 }
@@ -904,7 +923,8 @@ int fuse_qlease_apply(struct inode *inode, const struct fuse_quota_lease *ql,
 		l->tsd.deadline = jiffies;
 		l->flushed_all_at = jiffies;
 		fuse_qlease_apply_part(l, ql, true, true);
-		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
+		fuse_qlease_set_renew_at(l,
+			fuse_qlease_spread_renew(fuse_qlease_next_renew(l)));
 		spin_unlock(&l->lock);
 		hash_add(fc->qlease_hash, &l->hnode, l->lease_id);
 		fuse_qlease_link(fi, l);
@@ -1385,7 +1405,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 		bool changed = fuse_qlease_apply_part(l, &ql, true, revive_tsd);
 
 		trace_fuse_qlease_renew_reply(l, &ql, changed);
-		fuse_qlease_set_renew_at(l, fuse_qlease_next_renew(l));
+		fuse_qlease_set_renew_at(l,
+			fuse_qlease_spread_renew(fuse_qlease_next_renew(l)));
 		/* arm and answer from the resulting state, not the reply */
 		if (l->tsd.rejected) {
 			fuse_qlease_arm(l, l->tsd.reject_until);
