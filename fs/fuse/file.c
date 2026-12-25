@@ -3497,6 +3497,14 @@ placed:
 			/* before generic_perform_write() raises it */
 			loff_t size_before = i_size_read(inode);
 
+			/*
+			 * Also before the copy, so that a renewal during a long
+			 * write flushes what it dirtied so far.
+			 */
+			if (fc->quota_lease &&
+			    iocb->ki_pos + iov_iter_count(from) > size_before)
+				set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+
 			written = generic_perform_write(iocb, from);
 			if (written > 0)
 				fuse_cached_write_update_time(inode);
