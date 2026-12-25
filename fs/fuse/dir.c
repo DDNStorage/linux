@@ -1807,20 +1807,6 @@ static int fuse_update_get_attr(struct mnt_idmap *idmap, struct inode *inode,
 	bool light = stat && fc->writeback_cache && S_ISREG(inode->i_mode) &&
 		     !(flags & AT_STATX_FORCE_SYNC);
 
-	/*
-	 * A lite stat is answered from the last committed size and only ever
-	 * raises i_size (fuse_statx_light_merge()).  When a reply with no
-	 * floor sample left a smaller size stale, or a shrink is pending, ask
-	 * for the exact size instead; its reply decides
-	 * (fuse_size_floor_check()).  Not after every revoke: under a
-	 * shared-file write elsewhere that would make every stat take sattr
-	 * PR and step the writers down.
-	 */
-	if (light && (request_mask & STATX_SIZE) &&
-	    fuse_size_needs_server(inode) &&
-	    test_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state))
-		light = false;
-
 	/* FUSE only supports basic stats and possibly btime */
 	sx_mask &= STATX_BASIC_STATS | STATX_BTIME;
 retry:
@@ -1856,6 +1842,52 @@ retry:
 	else
 		sync = time_before64(fi->i_time, get_jiffies_64());
 
+	/*
+	 * An update under fi->lock clears inval_mask before it writes i_size and
+	 * the other attributes, and may mark some of them stale again.  So test
+	 * inval_mask again and copy the attributes in one attr_seq section: the
+	 * update is then seen either not at all, with the attributes still stale,
+	 * or whole.  Not under fi->lock, which many processes that stat() the same
+	 * file would contend for.
+	 */
+	if (!sync) {
+		unsigned int seq;
+
+		do {
+			seq = read_seqcount_begin(&fi->attr_seq);
+			if (sx_mask && !(flags & AT_STATX_DONT_SYNC))
+				sync = sx_mask & READ_ONCE(fi->inval_mask) &
+				       ~cache_mask;
+			if (!sync && stat) {
+				generic_fillattr(idmap, sx_mask, inode, stat);
+				stat->mode = fi->orig_i_mode;
+				stat->ino = fi->orig_ino;
+				stat->blksize = 1 << fi->cached_i_blkbits;
+				if (test_bit(FUSE_I_BTIME, &fi->state)) {
+					stat->btime = fi->i_btime;
+					stat->result_mask |= STATX_BTIME;
+				}
+			}
+		} while (read_seqcount_retry(&fi->attr_seq, seq));
+	}
+
+	/*
+	 * A lite stat is answered from the last committed size and only ever
+	 * raises i_size (fuse_statx_light_merge()).  When a reply with no
+	 * floor sample left a smaller size stale, or a shrink is pending, ask
+	 * for the exact size instead; its reply decides
+	 * (fuse_size_floor_check()).  Not after every revoke: under a
+	 * shared-file write elsewhere that would make every stat take sattr
+	 * PR and step the writers down.
+	 *
+	 * Tested after the attr_seq section above: the update that made it find
+	 * the size stale may have set the bit as well.
+	 */
+	if (light && (request_mask & STATX_SIZE) &&
+	    fuse_size_needs_server(inode) &&
+	    test_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state))
+		light = false;
+
 	if (sync) {
 		forget_all_cached_acls(inode);
 		if (!fc->no_statx) {
@@ -1871,17 +1903,7 @@ retry:
 					      srv_size);
 		}
 	} else if (stat) {
-		generic_fillattr(idmap, sx_mask, inode, stat);
-		stat->mode = fi->orig_i_mode;
-		stat->ino = fi->orig_ino;
 		err = fuse_inode_dev(inode, &stat->dev);
-		if (err)
-			return err;
-		stat->blksize = 1 << fi->cached_i_blkbits;
-		if (test_bit(FUSE_I_BTIME, &fi->state)) {
-			stat->btime = fi->i_btime;
-			stat->result_mask |= STATX_BTIME;
-		}
 	}
 
 	return err;
@@ -1988,6 +2010,7 @@ static int fuse_apply_size_shrink_locked(struct inode *inode,
 					       FUSE_RANGE_LOCK_WRITE);
 	filemap_invalidate_lock(mapping);
 	spin_lock(&fi->lock);
+	write_seqcount_begin(&fi->attr_seq);
 	old = inode->i_size;
 	if (size != old) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
@@ -1997,6 +2020,7 @@ static int fuse_apply_size_shrink_locked(struct inode *inode,
 	}
 	fuse_size_floor_set(fi, size);
 	set_mask_bits(&fi->inval_mask, STATX_SIZE, 0);
+	write_seqcount_end(&fi->attr_seq);
 	spin_unlock(&fi->lock);
 	if (lowered)
 		truncate_pagecache(inode, size);
@@ -2204,6 +2228,26 @@ static int fuse_perm_getattr(struct inode *inode, int mask, int perm_mask)
 }
 
 /*
+ * Whether the cached mode, uid or gid has to be fetched before a permission
+ * check.  Tested in an attr_seq section, as an update marks them valid before
+ * it writes them: once this returns false, the caller reads what that update
+ * wrote.  Not generic_permission() itself, which may sleep in the ACL lookup.
+ */
+static bool fuse_perm_attrs_stale(struct fuse_inode *fi, u32 perm_mask)
+{
+	unsigned int seq;
+	bool stale;
+
+	do {
+		seq = read_seqcount_begin(&fi->attr_seq);
+		stale = (perm_mask & READ_ONCE(fi->inval_mask)) ||
+			time_before64(fi->i_perm_time, get_jiffies_64());
+	} while (read_seqcount_retry(&fi->attr_seq, seq));
+
+	return stale;
+}
+
+/*
  * Check permission.  The two basic access models of FUSE are:
  *
  * 1) Local access checking ('default_permissions' mount option) based
@@ -2235,10 +2279,7 @@ static int fuse_permission(struct mnt_idmap *idmap,
 	 */
 	if (fc->default_permissions ||
 	    ((mask & MAY_EXEC) && S_ISREG(inode->i_mode))) {
-		struct fuse_inode *fi = get_fuse_inode(inode);
-
-		if (perm_mask & READ_ONCE(fi->inval_mask) ||
-		    time_before64(fi->i_perm_time, get_jiffies_64())) {
+		if (fuse_perm_attrs_stale(get_fuse_inode(inode), perm_mask)) {
 			refreshed = true;
 
 			err = fuse_perm_getattr(inode, mask, perm_mask);
@@ -2790,6 +2831,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		stale = READ_ONCE(fi->inval_mask);
 	}
 
+	write_seqcount_begin(&fi->attr_seq);
 	fuse_change_attributes_common(inode, &outarg.attr, NULL,
 				      ATTR_TIMEOUT(&outarg),
 				      fuse_get_cache_mask(inode) & STATX_SIZE, 0);
@@ -2811,6 +2853,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	/* see the comment in fuse_change_attributes() */
 	if (!is_wb || is_truncate)
 		i_size_write(inode, outarg.attr.size);
+	write_seqcount_end(&fi->attr_seq);
 
 	spin_unlock(&fi->lock);
 
