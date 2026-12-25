@@ -1856,6 +1856,35 @@ retry:
 	else
 		sync = time_before64(fi->i_time, get_jiffies_64());
 
+	/*
+	 * An update under fi->lock clears inval_mask before it writes i_size and
+	 * the other attributes, and may mark some of them stale again.  So test
+	 * inval_mask again and copy the attributes in one attr_seq section: the
+	 * update is then seen either not at all, with the attributes still stale,
+	 * or whole.  Not under fi->lock, which many processes that stat() the same
+	 * file would contend for.
+	 */
+	if (!sync) {
+		unsigned int seq;
+
+		do {
+			seq = read_seqcount_begin(&fi->attr_seq);
+			if (sx_mask && !(flags & AT_STATX_DONT_SYNC))
+				sync = sx_mask & READ_ONCE(fi->inval_mask) &
+				       ~cache_mask;
+			if (!sync && stat) {
+				generic_fillattr(idmap, sx_mask, inode, stat);
+				stat->mode = fi->orig_i_mode;
+				stat->ino = fi->orig_ino;
+				stat->blksize = 1 << fi->cached_i_blkbits;
+				if (test_bit(FUSE_I_BTIME, &fi->state)) {
+					stat->btime = fi->i_btime;
+					stat->result_mask |= STATX_BTIME;
+				}
+			}
+		} while (read_seqcount_retry(&fi->attr_seq, seq));
+	}
+
 	if (sync) {
 		forget_all_cached_acls(inode);
 		if (!fc->no_statx) {
@@ -1871,17 +1900,7 @@ retry:
 					      srv_size);
 		}
 	} else if (stat) {
-		generic_fillattr(idmap, sx_mask, inode, stat);
-		stat->mode = fi->orig_i_mode;
-		stat->ino = fi->orig_ino;
 		err = fuse_inode_dev(inode, &stat->dev);
-		if (err)
-			return err;
-		stat->blksize = 1 << fi->cached_i_blkbits;
-		if (test_bit(FUSE_I_BTIME, &fi->state)) {
-			stat->btime = fi->i_btime;
-			stat->result_mask |= STATX_BTIME;
-		}
 	}
 
 	return err;
@@ -1988,6 +2007,7 @@ static int fuse_apply_size_shrink_locked(struct inode *inode,
 					       FUSE_RANGE_LOCK_WRITE);
 	filemap_invalidate_lock(mapping);
 	spin_lock(&fi->lock);
+	write_seqcount_begin(&fi->attr_seq);
 	old = inode->i_size;
 	if (size != old) {
 		fi->attr_version = atomic64_inc_return(&fc->attr_version);
@@ -1997,6 +2017,7 @@ static int fuse_apply_size_shrink_locked(struct inode *inode,
 	}
 	fuse_size_floor_set(fi, size);
 	set_mask_bits(&fi->inval_mask, STATX_SIZE, 0);
+	write_seqcount_end(&fi->attr_seq);
 	spin_unlock(&fi->lock);
 	if (lowered)
 		truncate_pagecache(inode, size);
@@ -2790,6 +2811,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		stale = READ_ONCE(fi->inval_mask);
 	}
 
+	write_seqcount_begin(&fi->attr_seq);
 	fuse_change_attributes_common(inode, &outarg.attr, NULL,
 				      ATTR_TIMEOUT(&outarg),
 				      fuse_get_cache_mask(inode) & STATX_SIZE, 0);
@@ -2811,6 +2833,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	/* see the comment in fuse_change_attributes() */
 	if (!is_wb || is_truncate)
 		i_size_write(inode, outarg.attr.size);
+	write_seqcount_end(&fi->attr_seq);
 
 	spin_unlock(&fi->lock);
 

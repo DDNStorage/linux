@@ -19,6 +19,7 @@
 #include <linux/wait.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
+#include <linux/seqlock.h>
 #include <linux/mm.h>
 #include <linux/backing-dev.h>
 #include <linux/mutex.h>
@@ -208,6 +209,13 @@ struct fuse_inode {
 
 	/** Version of last attribute change */
 	u64 attr_version;
+
+	/*
+	 * Odd while an update under fi->lock has marked cached attributes valid
+	 * in inval_mask but has not written all of them yet, i_size last.  Lets
+	 * fuse_update_get_attr() copy them without taking fi->lock.
+	 */
+	seqcount_spinlock_t attr_seq;
 
 	/*
 	 * Bumped under fi->lock whenever the file may have shrunk behind a
