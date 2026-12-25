@@ -1158,13 +1158,15 @@ static bool fuse_qlease_flush_wanted(struct fuse_inode *fi, bool all)
  * the folio; if it still runs when filemap_flush() gets there, it ran at the
  * sample too. Sampled before the clear, it could start in between.
  *
+ * @wait for flush_lock, or leave the flush to its holder.
+ *
  * Returns the inode references taken, or NULL. They are not dropped here:
  * the last one of an unlinked inode evicts it, which waits for the writeback
  * just started. The caller drops them once its admit has returned, with no
  * lock held (fuse_qlease_renew()).
  */
 static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l,
-						     bool all)
+						     bool all, bool wait)
 {
 	struct fuse_conn *fc = l->fc;
 	struct fuse_qlease_iputs *batch = NULL;
@@ -1173,7 +1175,7 @@ static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l,
 	unsigned long now = jiffies;
 	bool tried = false, again = false;
 
-	if (all) {
+	if (wait) {
 		mutex_lock(&l->flush_lock);
 	} else {
 		/*
@@ -1334,7 +1336,7 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	struct fuse_qlease_iputs *batch;
 	struct fuse_quota_lease ql;
 	uint32_t flags;
-	bool ug_only;
+	bool ug_only, all;
 	int err;
 
 	spin_lock(&l->lock);
@@ -1353,7 +1355,8 @@ int fuse_qlease_renew(struct fuse_qlease *l, struct inode *via,
 	spin_unlock(&l->lock);
 
 	/* split changes to true at most, and a full flush does no harm then */
-	batch = fuse_qlease_flush(l, !READ_ONCE(l->split));
+	all = !READ_ONCE(l->split);
+	batch = fuse_qlease_flush(l, all, all);
 	flags = fuse_qlease_renew_flags(l, &ug_only);
 	err = fuse_qlease_send_admit(via, &ql, background, flags);
 	/*
@@ -1631,7 +1634,7 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 					      struct fuse_qlease, flush_work);
 	struct fuse_qlease_iputs *batch, *tmp;
 	unsigned long start = jiffies;
-	bool again, all = true;
+	bool again, due, all = true;
 	LLIST_HEAD(batches);
 
 	if (!READ_ONCE(l->fc->connected) || fuse_qlease_quota_off(l->fc))
@@ -1649,15 +1652,24 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 	/*
 	 * A renewal that finds flush_lock held leaves its flush to this work,
 	 * see fuse_qlease_flush(). The next one can find it held by the flush
-	 * run for the last one, so look again after each. A lease has one
-	 * renewal at a time, so this ends when the flushes keep up with them.
+	 * run for the last one, so look again after each. Flushes slower than
+	 * the renewals would keep this going, so it ends once the next full
+	 * flush is due: this work cannot run it before it returns, and it
+	 * flushes the extended files too.
 	 */
 	do {
-		batch = fuse_qlease_flush(l, all);
+		batch = fuse_qlease_flush(l, all, true);
 		if (batch)
 			llist_add(&batch->node, &batches);
 		all = false;
-	} while (xchg(&l->flush_missed, false));
+		if (!xchg(&l->flush_missed, false))
+			break;
+		spin_lock(&l->lock);
+		due = time_after_eq(jiffies,
+				    l->flushed_all_at + l->flush_period / 2);
+		spin_unlock(&l->lock);
+		again |= due;
+	} while (!due);
 
 	spin_lock(&l->lock);
 	/* the clock did not advance: the flush failed for lack of memory */
