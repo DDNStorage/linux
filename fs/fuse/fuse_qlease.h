@@ -85,7 +85,9 @@ struct fuse_qlease_half {
  *
  * l->flush_lock serializes the flush of a renewal with the full flush, which
  * share the flush bits of an inode. It is taken before the spinlocks and held
- * across filemap_flush(), which waits for no writeback.
+ * across filemap_flush(), which waits for no writeback. A renewal only tries
+ * it: while a full flush holds it, the renewal sets flush_missed, sends its
+ * admit, and the full flush runs the renewal's flush when it is done.
  *
  * Lifetime: fi->qlease is set with rcu_assign_pointer() under
  * fc->qlease_lock and read under rcu_read_lock(). The last put removes the
@@ -125,6 +127,7 @@ struct fuse_qlease {
 	struct delayed_work	work;		/* renewal, expiry */
 	struct delayed_work	flush_work;	/* full flush */
 	struct mutex		flush_lock;
+	bool			flush_missed;	/* a renewal found flush_lock held */
 	refcount_t		ref;
 	struct rcu_head		rcu;
 };
