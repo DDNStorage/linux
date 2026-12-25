@@ -103,10 +103,11 @@ struct fuse_ring_queue {
 	struct list_head fuse_req_queue;
 
 	/*
-	 * requests a task is blocked on, promoted WRITEs and synchronous
-	 * critical requests, waiting for an entry slot. Served in order and
-	 * ahead of fuse_req_queue, but at most FUSE_URING_PRIO_BURST in a row
-	 * while fuse_req_queue has requests, see fuse_uring_next_queued().
+	 * requests a task is blocked on, promoted WRITEs, synchronous critical
+	 * requests and admitted non-critical foreground ones, waiting for an
+	 * entry slot. Served in order and ahead of fuse_req_queue, but at most
+	 * FUSE_URING_PRIO_BURST in a row while fuse_req_queue has requests, see
+	 * fuse_uring_next_queued().
 	 */
 	struct list_head fuse_req_prio_queue;
 
@@ -130,9 +131,10 @@ struct fuse_ring_queue {
 
 	/*
 	 * non-critical requests, foreground and background, on fuse_req_queue
-	 * or in userspace. With the writeback cache they are limited to the
-	 * entries that are not critical entries, which are used only by
-	 * uring_critical requests, see fuse_uring_max_noncritical().
+	 * or fuse_req_prio_queue or in userspace. With the writeback cache
+	 * they are limited to the entries that are not critical entries, which
+	 * are used only by uring_critical requests, see
+	 * fuse_uring_max_noncritical().
 	 */
 	unsigned int active_noncritical;
 
