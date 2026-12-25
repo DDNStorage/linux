@@ -476,6 +476,20 @@ enum {
 	 */
 	FUSE_I_FORCE_DIO,
 	/*
+	 * A buffered write raised i_size and its pages were not flushed by a
+	 * quota lease renewal yet, so the growth may be uncharged. Set after
+	 * the pages are dirty, cleared before a renewal starts writeback.
+	 */
+	FUSE_I_QLEASE_EXTENDED,
+	/*
+	 * The next renewal flushes the inode if it is dirty: a full flush did
+	 * not start it, or the flush of an extension may have skipped a folio
+	 * under writeback. See fuse_qlease_flush().
+	 */
+	FUSE_I_QLEASE_FLUSH_RETRY,
+	/* fuse_writepages() started nothing, the connection was congested */
+	FUSE_I_WB_SKIPPED,
+	/*
 	 * A DLM lock was taken on this inode and no attribute reply has
 	 * arrived since: i_time is bounded to dlm_attr_timeout seconds from
 	 * the lock, see fuse_dlm_attr_timeout().
@@ -752,8 +766,9 @@ struct fuse_io_priv {
  * FR_URING_BG_RETURNED: fuse-io-uring gave back the request's share of
  *			fc->active_background before fuse_request_end()
  * FR_URING_PRIO:	on a priority list of its io-uring queue, or was there
- *			before it got an entry: a promoted WRITE or a synchronous
- *			critical request, see fuse_uring_promote_req()
+ *			before it got an entry: a promoted WRITE, a synchronous
+ *			critical request, see fuse_uring_promote_req(), or a
+ *			non-critical foreground request that got its slot
  * FR_URING_BQ:		background request queued by fuse_uring_queue_bq_req(),
  *			not flushed from fc->bg_queue before the ring was ready
  */

@@ -1895,7 +1895,8 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (fc->writeback_cache && fc->dlm)
 		fuse_get_dlm_lock(file, iocb->ki_pos, iov_iter_count(to),
 				  FUSE_PAGE_LOCK_READ,
-				  range_locked ? &rlock : NULL, false, 0);
+				  range_locked ? &rlock : NULL,
+				  FUSE_QLEASE_ADMIT_NONE, 0);
 
 	/*
 	 * Ensure the range lock is LOCKED before touching the page cache:
@@ -1998,7 +1999,8 @@ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			if (!window)
 				break;
 			fuse_get_dlm_lock(file, iocb->ki_pos, remain,
-					  FUSE_PAGE_LOCK_READ, &rlock, false, 0);
+					  FUSE_PAGE_LOCK_READ, &rlock,
+					  FUSE_QLEASE_ADMIT_NONE, 0);
 			err = fuse_range_lock_mark_locked(fi, &rlock);
 			if (err) {
 				res = err;
@@ -2698,7 +2700,7 @@ static int fuse_cache_wr_dlm_lock(struct file *file, loff_t pos, size_t len,
 				  struct fuse_range_lock *rlock)
 {
 	int err = fuse_get_dlm_lock(file, pos, len, FUSE_PAGE_LOCK_WRITE,
-				    rlock, true, 0);
+				    rlock, FUSE_QLEASE_ADMIT_WRITE, 0);
 
 	/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 	WARN_ON_ONCE(err == FUSE_QLEASE_RESTART);
@@ -2834,7 +2836,8 @@ static ssize_t fuse_cache_wr_append_place(struct kiocb *iocb,
 
 	/* @offset is ignored: the append asks from the page of i_size */
 	err = fuse_get_dlm_lock(file, 0, count, FUSE_PAGE_LOCK_WRITE, rlock,
-				true, FUSE_DLM_LOCK_APPEND);
+				FUSE_QLEASE_ADMIT_WRITE,
+				FUSE_DLM_LOCK_APPEND);
 	/* admit set: fuse_get_dlm_lock() checks again, never restarts */
 	if (WARN_ON_ONCE(err == FUSE_QLEASE_RESTART))
 		err = -EIO;
@@ -3615,6 +3618,8 @@ placed:
 		loff_t pos = iocb->ki_pos;
 		loff_t end = pos + count;
 		loff_t orig_size = 0;
+		/* before the claim below, or iomap, raises it */
+		loff_t size_before = i_size_read(inode);
 		bool extended = false;
 
 		/*
@@ -3653,9 +3658,28 @@ placed:
 				pagecache_isize_extended(inode, orig_size, pos);
 		}
 
+		/*
+		 * Also before the copy, so that a renewal during a long write
+		 * flushes what it dirtied so far.
+		 */
+		if (fc->quota_lease && end > size_before)
+			set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+
 		written = fuse_writeback_write_iter(iocb, from, file);
 		if (written > 0)
 			fuse_cached_write_update_time(inode);
+		/*
+		 * The next quota lease renewal has to flush this growth. After
+		 * the last page is dirty and i_size is raised: a renewal clears
+		 * the bit before it starts writeback. A size_before that
+		 * another writer raised meanwhile sets it for nothing, which
+		 * costs one flush.
+		 */
+		if (fc->quota_lease && written > 0 &&
+		    iocb->ki_pos > size_before) {
+			smp_mb__before_atomic();	/* the pages are dirty first */
+			set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+		}
 
 		/*
 		 * Reconcile the speculative extension with what was actually
@@ -4370,7 +4394,7 @@ static void fuse_write_grant_ahead(struct file *out, loff_t pos, size_t len)
 	 */
 	if (fuse_range_lock_try_mark_locked(fi, &rlock))
 		fuse_get_dlm_lock(out, pos, end - pos, FUSE_PAGE_LOCK_WRITE,
-				  &rlock, false, 0);
+				  &rlock, FUSE_QLEASE_ADMIT_NONE, 0);
 	fuse_range_lock_release(fi, &rlock);
 }
 
@@ -4953,8 +4977,13 @@ static int fuse_writepages(struct address_space *mapping,
 		return -EIO;
 
 	if (wbc->sync_mode == WB_SYNC_NONE &&
-	    fc->num_background >= fc->congestion_threshold)
+	    fc->num_background >= fc->congestion_threshold) {
+		/* fuse_qlease_flush() looks at it after filemap_flush() */
+		if (fc->quota_lease)
+			set_bit(FUSE_I_WB_SKIPPED,
+				&get_fuse_inode(inode)->state);
 		return 0;
+	}
 
 	return iomap_writepages(&wpc);
 }
@@ -5594,7 +5623,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				 * all it takes.
 				 */
 				err = fuse_get_dlm_lock(file, bpos, blen,
-							mode, &rlock, qlease, 0);
+							mode, &rlock,
+							qlease ? FUSE_QLEASE_ADMIT_STORE :
+								 FUSE_QLEASE_ADMIT_NONE,
+							0);
 				if (qlease && err != -EINTR &&
 				    err != -ERESTARTSYS) {
 					if (err >= 0 || err == -ENOSYS) {
@@ -5696,7 +5728,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			 * checks no lease and takes the grant only.
 			 */
 			err = fuse_get_dlm_lock(file, bpos, blen, mode,
-						&rlock, qlease, 0);
+						&rlock,
+						qlease ? FUSE_QLEASE_ADMIT_STORE :
+							 FUSE_QLEASE_ADMIT_NONE,
+						0);
 			if (err < 0 && err != -ENOSYS) {
 				fuse_range_lock_release(fi, &rlock);
 				return vmf_error(err);
