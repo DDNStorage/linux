@@ -160,6 +160,7 @@ static struct inode *fuse_alloc_inode(struct super_block *sb)
 	fi->inval_mask = ~0;
 	mutex_init(&fi->mutex);
 	spin_lock_init(&fi->lock);
+	seqcount_spinlock_init(&fi->attr_seq, &fi->lock);
 	fi->forget = fuse_alloc_forget();
 	if (!fi->forget)
 		goto out_free;
@@ -800,6 +801,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 		fuse_size_floor_raise(fi, srv_size);
 
 	old_mtime = inode_get_mtime(inode);
+	write_seqcount_begin(&fi->attr_seq);
 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
 				      evict_ctr);
 	/*
@@ -821,6 +823,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
 	 */
 	if (have_size && !(cache_mask & STATX_SIZE))
 		i_size_write(inode, attr->size);
+	write_seqcount_end(&fi->attr_seq);
 	spin_unlock(&fi->lock);
 
 	/*
