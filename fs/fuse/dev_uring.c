@@ -299,7 +299,16 @@ static void fuse_uring_admit_fg(struct fuse_ring_queue *queue)
 	set_bit(FR_URING_NONCRIT, &req->flags);
 	queue->active_noncritical++;
 
-	list_move_tail(&req->list, &queue->fuse_req_queue);
+	/*
+	 * A task is blocked on it, so it goes ahead of the writeback backlog.
+	 * Behind it, it would also hold its non-critical slot for as long as
+	 * the backlog lasts, seconds after a flush, and a few DLM lock requests
+	 * would keep every other foreground request, such as the renewal of a
+	 * quota lease, from being admitted. It may block in userspace, so it
+	 * stays counted as non-critical and never holds a critical entry.
+	 */
+	set_bit(FR_URING_PRIO, &req->flags);
+	list_move_tail(&req->list, &queue->fuse_req_prio_queue);
 }
 
 /*
