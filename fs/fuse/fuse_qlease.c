@@ -1253,7 +1253,8 @@ out:
 /*
  * The FUSE_QADMIT_* flags of a renewal sent now. It asks for UG alone while the
  * TSD time left covers the next UG period (RED-60216 D4), which is the granted
- * UG TTL, or the renewal interval while UG is rejected, and else for TSD too.
+ * UG TTL, or two renewal intervals while UG is rejected, and else for TSD too.
+ * Either is twice the time to the next renewal, so TSD has half of it left then.
  * @ug_only returns which. A server that reports no TSD TTL is never sent
  * FUSE_QADMIT_TSD, and its renewals count for both halves.
  */
@@ -1263,7 +1264,7 @@ static uint32_t fuse_qlease_renew_flags(struct fuse_qlease *l, bool *ug_only)
 	unsigned long period;
 
 	spin_lock(&l->lock);
-	period = l->ug.rejected ? fuse_qlease_reject_renew() : l->ug.ttl;
+	period = l->ug.rejected ? 2 * fuse_qlease_reject_renew() : l->ug.ttl;
 	*ug_only = l->split && fuse_qlease_half_valid(&l->tsd) &&
 		   fuse_qlease_half_left(&l->tsd) >= period;
 	if (l->split && !*ug_only)
