@@ -213,7 +213,8 @@ struct fuse_inode {
 	/*
 	 * Odd while an update under fi->lock has marked cached attributes valid
 	 * in inval_mask but has not written all of them yet, i_size last.  Lets
-	 * fuse_update_get_attr() copy them without taking fi->lock.
+	 * fuse_update_get_attr() copy them, and fuse_permission() test them,
+	 * without taking fi->lock.
 	 */
 	seqcount_spinlock_t attr_seq;
 

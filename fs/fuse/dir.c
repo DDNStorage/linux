@@ -2228,6 +2228,26 @@ static int fuse_perm_getattr(struct inode *inode, int mask, int perm_mask)
 }
 
 /*
+ * Whether the cached mode, uid or gid has to be fetched before a permission
+ * check.  Tested in an attr_seq section, as an update marks them valid before
+ * it writes them: once this returns false, the caller reads what that update
+ * wrote.  Not generic_permission() itself, which may sleep in the ACL lookup.
+ */
+static bool fuse_perm_attrs_stale(struct fuse_inode *fi, u32 perm_mask)
+{
+	unsigned int seq;
+	bool stale;
+
+	do {
+		seq = read_seqcount_begin(&fi->attr_seq);
+		stale = (perm_mask & READ_ONCE(fi->inval_mask)) ||
+			time_before64(fi->i_perm_time, get_jiffies_64());
+	} while (read_seqcount_retry(&fi->attr_seq, seq));
+
+	return stale;
+}
+
+/*
  * Check permission.  The two basic access models of FUSE are:
  *
  * 1) Local access checking ('default_permissions' mount option) based
@@ -2259,10 +2279,7 @@ static int fuse_permission(struct mnt_idmap *idmap,
 	 */
 	if (fc->default_permissions ||
 	    ((mask & MAY_EXEC) && S_ISREG(inode->i_mode))) {
-		struct fuse_inode *fi = get_fuse_inode(inode);
-
-		if (perm_mask & READ_ONCE(fi->inval_mask) ||
-		    time_before64(fi->i_perm_time, get_jiffies_64())) {
+		if (fuse_perm_attrs_stale(get_fuse_inode(inode), perm_mask)) {
 			refreshed = true;
 
 			err = fuse_perm_getattr(inode, mask, perm_mask);
