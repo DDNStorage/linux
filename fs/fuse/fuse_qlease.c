@@ -1607,9 +1607,10 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 {
 	struct fuse_qlease *l = container_of(to_delayed_work(work),
 					      struct fuse_qlease, flush_work);
-	struct fuse_qlease_iputs *batch, *missed = NULL;
+	struct fuse_qlease_iputs *batch, *tmp;
 	unsigned long start = jiffies;
-	bool again;
+	bool again, all = true;
+	LLIST_HEAD(batches);
 
 	if (!READ_ONCE(l->fc->connected) || fuse_qlease_quota_off(l->fc))
 		goto out;
@@ -1623,20 +1624,26 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 	WRITE_ONCE(l->written, false);
 	spin_unlock(&l->lock);
 
-	batch = fuse_qlease_flush(l, true);
-	/* a renewal left its flush to this one, see fuse_qlease_flush() */
-	if (xchg(&l->flush_missed, false))
-		missed = fuse_qlease_flush(l, false);
+	/*
+	 * A renewal that finds flush_lock held leaves its flush to this work,
+	 * see fuse_qlease_flush(). The next one can find it held by the flush
+	 * run for the last one, so look again after each. A lease has one
+	 * renewal at a time, so this ends when the flushes keep up with them.
+	 */
+	do {
+		batch = fuse_qlease_flush(l, all);
+		if (batch)
+			llist_add(&batch->node, &batches);
+		all = false;
+	} while (xchg(&l->flush_missed, false));
 
 	spin_lock(&l->lock);
 	/* the clock did not advance: the flush failed for lack of memory */
 	if (again || l->written || time_before(l->flushed_all_at, start))
 		fuse_qlease_arm_flush(l);
 	spin_unlock(&l->lock);
-	if (batch)
+	llist_for_each_entry_safe(batch, tmp, llist_del_all(&batches), node)
 		fuse_qlease_put_inodes(batch);
-	if (missed)
-		fuse_qlease_put_inodes(missed);
 out:
 	fuse_qlease_put(l);	/* the queued work's reference */
 }
