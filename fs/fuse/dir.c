@@ -1807,20 +1807,6 @@ static int fuse_update_get_attr(struct mnt_idmap *idmap, struct inode *inode,
 	bool light = stat && fc->writeback_cache && S_ISREG(inode->i_mode) &&
 		     !(flags & AT_STATX_FORCE_SYNC);
 
-	/*
-	 * A lite stat is answered from the last committed size and only ever
-	 * raises i_size (fuse_statx_light_merge()).  When a reply with no
-	 * floor sample left a smaller size stale, or a shrink is pending, ask
-	 * for the exact size instead; its reply decides
-	 * (fuse_size_floor_check()).  Not after every revoke: under a
-	 * shared-file write elsewhere that would make every stat take sattr
-	 * PR and step the writers down.
-	 */
-	if (light && (request_mask & STATX_SIZE) &&
-	    fuse_size_needs_server(inode) &&
-	    test_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state))
-		light = false;
-
 	/* FUSE only supports basic stats and possibly btime */
 	sx_mask &= STATX_BASIC_STATS | STATX_BTIME;
 retry:
@@ -1884,6 +1870,23 @@ retry:
 			}
 		} while (read_seqcount_retry(&fi->attr_seq, seq));
 	}
+
+	/*
+	 * A lite stat is answered from the last committed size and only ever
+	 * raises i_size (fuse_statx_light_merge()).  When a reply with no
+	 * floor sample left a smaller size stale, or a shrink is pending, ask
+	 * for the exact size instead; its reply decides
+	 * (fuse_size_floor_check()).  Not after every revoke: under a
+	 * shared-file write elsewhere that would make every stat take sattr
+	 * PR and step the writers down.
+	 *
+	 * Tested after the attr_seq section above: the update that made it find
+	 * the size stale may have set the bit as well.
+	 */
+	if (light && (request_mask & STATX_SIZE) &&
+	    fuse_size_needs_server(inode) &&
+	    test_bit(FUSE_I_SIZE_WANT_EXACT, &fi->state))
+		light = false;
 
 	if (sync) {
 		forget_all_cached_acls(inode);
