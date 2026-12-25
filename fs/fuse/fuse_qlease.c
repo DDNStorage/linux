@@ -1041,6 +1041,10 @@ static int fuse_qlease_send_admit(struct inode *inode,
 	 */
 	args.force = background;
 	args.nocreds = background;
+	/*
+	 * Not uring_critical: redfsd may block on the owner's attribute lock or
+	 * on the quota service.
+	 */
 	err = fuse_simple_request(fm, &args);
 	/* -EAGAIN, -ENOSYS: -EIO; -EINTR: restart or -EIO */
 	return err ? fuse_qlease_reply_error(err) : 0;
@@ -1149,7 +1153,21 @@ static struct fuse_qlease_iputs *fuse_qlease_flush(struct fuse_qlease *l,
 	unsigned long now = jiffies;
 	bool tried = false, again = false;
 
-	mutex_lock(&l->flush_lock);
+	if (all) {
+		mutex_lock(&l->flush_lock);
+	} else {
+		/*
+		 * A renewal does not wait for a full flush, which can take
+		 * seconds: the lease could expire meanwhile. The full flush
+		 * then runs this one when it is done. Pairs with the xchg() in
+		 * fuse_qlease_flush_work(): one of the two sees the other.
+		 */
+		WRITE_ONCE(l->flush_missed, true);
+		smp_mb();	/* flush_missed before the trylock, see above */
+		if (!mutex_trylock(&l->flush_lock))
+			return NULL;
+		WRITE_ONCE(l->flush_missed, false);
+	}
 	spin_lock(&fc->qlease_lock);
 	list_for_each_entry(fi, &l->inodes, qlease_node) {
 		if (!mapping_tagged(fi->inode.i_mapping, PAGECACHE_TAG_DIRTY))
@@ -1589,7 +1607,7 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 {
 	struct fuse_qlease *l = container_of(to_delayed_work(work),
 					      struct fuse_qlease, flush_work);
-	struct fuse_qlease_iputs *batch;
+	struct fuse_qlease_iputs *batch, *missed = NULL;
 	unsigned long start = jiffies;
 	bool again;
 
@@ -1606,6 +1624,9 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 	spin_unlock(&l->lock);
 
 	batch = fuse_qlease_flush(l, true);
+	/* a renewal left its flush to this one, see fuse_qlease_flush() */
+	if (xchg(&l->flush_missed, false))
+		missed = fuse_qlease_flush(l, false);
 
 	spin_lock(&l->lock);
 	/* the clock did not advance: the flush failed for lack of memory */
@@ -1614,6 +1635,8 @@ static void fuse_qlease_flush_work(struct work_struct *work)
 	spin_unlock(&l->lock);
 	if (batch)
 		fuse_qlease_put_inodes(batch);
+	if (missed)
+		fuse_qlease_put_inodes(missed);
 out:
 	fuse_qlease_put(l);	/* the queued work's reference */
 }
