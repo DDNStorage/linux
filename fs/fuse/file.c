@@ -3821,6 +3821,13 @@ placed:
 		}
 
 		/*
+		 * Also before the copy, so that a renewal during a long write
+		 * flushes what it dirtied so far.
+		 */
+		if (fc->quota_lease && end > size_before)
+			set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+
+		/*
 		 * Use iomap so that we can do granular uptodate reads
 		 * and granular dirty tracking for large folios.
 		 */
