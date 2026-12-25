@@ -3656,6 +3656,13 @@ placed:
 				pagecache_isize_extended(inode, orig_size, pos);
 		}
 
+		/*
+		 * Also before the copy, so that a renewal during a long write
+		 * flushes what it dirtied so far.
+		 */
+		if (fc->quota_lease && end > size_before)
+			set_bit(FUSE_I_QLEASE_EXTENDED, &fi->state);
+
 		written = fuse_writeback_write_iter(iocb, from, file);
 		if (written > 0)
 			fuse_cached_write_update_time(inode);
