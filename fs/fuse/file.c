@@ -5352,15 +5352,8 @@ static int fuse_fault_read_private_folios(struct file *file,
  * losing the trylock means a read IS in flight, which resolves the
  * index on its own.  Does not consume the caller's reference.
  *
- * No freshness test gates the install, deliberately; the caller only
- * leaves out what fuse_fault_read_private_folios() marked.  The server
- * revokes this client's own grant to serve the private READ (it does
- * not exempt the requester), so the READ's own revoke notification is
- * in flight more or less whenever this is called, and any
- * "nothing invalidated this inode across the READ window" check
- * (grant record, attr_version, a data-inval counter -- all were
- * tried) fails on every pass: the probe destroys what it measures,
- * and the fault livelocks re-reading forever.  Instead the caller
+ * The caller leaves out what fuse_fault_read_private_folios() marked, and
+ * all of it when the reply may be stale, see fuse_fault_read_fresh().  It
  * keeps the range lock LOCKED from here through filemap_fault(), so
  * the notification (which takes the range lock in LOCKED state to
  * drop pages) cannot remove the folio before the PTE is mapped --
@@ -5402,6 +5395,35 @@ static void fuse_fault_install_folio(struct inode *inode,
 		folio_unlock(stale);
 	}
 	folio_put(stale);
+}
+
+/*
+ * Whether what fuse_fault_read_private_folios() read may be installed.  Called
+ * with @rlock LOCKED, after it was in INIT state for the READ.
+ *
+ * INIT does not hold off an invalidation.  One that ran meanwhile let another
+ * node write the range after the server had answered the READ.  Installed, the
+ * reply would be a clean, uptodate folio with old data, and the next store to
+ * it would send all of it to the server, over what the other node wrote to
+ * the same page.  An invalidation that ended before the READ was sent has
+ * the same effect and shows as a missing grant.  Either way the fault starts
+ * over with a new grant.
+ *
+ * Not for a file opened O_DIRECT: the server locks its READs, which revokes the
+ * WRITE grant of this very node, so that the test would fail each time.
+ */
+static bool fuse_fault_read_fresh(struct file *file, struct fuse_range_lock *rlock,
+				  loff_t pos, size_t len,
+				  enum fuse_page_lock_mode mode)
+{
+	struct fuse_inode *fi = get_fuse_inode(file_inode(file));
+
+	/* The lock request may have found that the server has no DLM */
+	if ((file->f_flags & O_DIRECT) || !get_fuse_conn(file_inode(file))->dlm)
+		return true;
+
+	return !fuse_range_lock_overtaken(fi, rlock) &&
+	       fuse_dlm_lock_is_held(fi, pos, len, mode);
 }
 
 static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
@@ -5623,15 +5645,19 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 					pgoff_t fbase;
 					int nr, i;
 
-					fuse_range_lock_mark_init(fi, &rlock);
+					fuse_range_lock_mark_init_watch(fi, &rlock);
 					nr = fuse_fault_read_private_folios(
 						file, inode, vmf->pgoff,
 						&fbase, folios, &skip);
 					if (nr > 0) {
-						bool locked = !fuse_range_lock_mark_locked(fi, &rlock);
+						bool fresh = false;
+
+						if (!fuse_range_lock_mark_locked(fi, &rlock))
+							fresh = fuse_fault_read_fresh(file,
+								&rlock, bpos, blen, mode);
 
 						for (i = 0; i < nr; i++) {
-							if (locked && !test_bit(i, &skip))
+							if (fresh && !test_bit(i, &skip))
 								fuse_fault_install_folio(inode, folios[i], fbase + i);
 							folio_put(folios[i]);
 						}
@@ -5689,6 +5715,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 			struct folio *folios[FUSE_FAULT_BATCH_PAGES];
 			unsigned long skip;
 			pgoff_t fbase;
+			bool fresh;
 			int nr, i;
 
 			/*
@@ -5734,7 +5761,7 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 						    fi->nodeid, vmf->pgoff,
 						    tries);
 
-			fuse_range_lock_mark_init(fi, &rlock);
+			fuse_range_lock_mark_init_watch(fi, &rlock);
 			nr = fuse_fault_read_private_folios(file, inode,
 							    vmf->pgoff,
 							    &fbase, folios,
@@ -5770,8 +5797,9 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 				fuse_range_lock_release(fi, &rlock);
 				return vmf_error(err);
 			}
+			fresh = fuse_fault_read_fresh(file, &rlock, bpos, blen, mode);
 			for (i = 0; i < nr; i++) {
-				if (!test_bit(i, &skip))
+				if (fresh && !test_bit(i, &skip))
 					fuse_fault_install_folio(inode,
 								 folios[i],
 								 fbase + i);
