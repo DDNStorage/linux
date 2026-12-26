@@ -1392,11 +1392,12 @@ static bool fuse_range_try_lock_locked(struct fuse_range_lock_tree *tree,
 	if (!conflict) {
 		struct fuse_range_lock *cur;
 
-		/* What overlaps now is in INIT state: tell its holder */
+		/* An INIT range does not hold this one off: tell its holder */
 		for (cur = fuse_range_it_iter_first(&tree->root, lock->start,
 						    lock->end); cur;
 		     cur = fuse_range_it_iter_next(cur, lock->start, lock->end))
-			cur->overtaken = true;
+			if (cur->state == FUSE_RANGE_LOCK_INIT)
+				cur->overtaken = true;
 
 		lock->state = FUSE_RANGE_LOCK_LOCKED;
 		lock->overtaken = false;
