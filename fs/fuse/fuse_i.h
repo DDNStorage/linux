@@ -239,6 +239,9 @@ struct fuse_inode {
 	u64 size_floor_epoch;
 	bool size_pushed;
 
+	/* Fault READs left out in a row, see fuse_fault_read_fresh() */
+	atomic_t fault_stale;
+
 
 	/*
 	 * size_gen as of the last size a buffered read fetched from the

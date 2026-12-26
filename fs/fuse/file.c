@@ -5391,21 +5391,35 @@ static void fuse_fault_install_folio(struct inode *inode,
  * the same effect and shows as a missing grant.  Either way the fault starts
  * over with a new grant.
  *
- * Not for a file opened O_DIRECT: the server locks its READs, which revokes the
- * WRITE grant of this very node, so that the test would fail each time.
+ * Not for a FOPEN_DIRECT_IO file: the server locks its READs, which can revoke
+ * the WRITE grant of this very node, so that the test would fail each time.
+ * The server decides that at open, for O_DIRECT among others, and fcntl() can
+ * change O_DIRECT in f_flags later without telling it.
  */
 static bool fuse_fault_read_fresh(struct file *file, struct fuse_range_lock *rlock,
 				  loff_t pos, size_t len,
 				  enum fuse_page_lock_mode mode)
 {
 	struct fuse_inode *fi = get_fuse_inode(file_inode(file));
+	struct fuse_file *ff = file->private_data;
+	int stale;
 
 	/* The lock request may have found that the server has no DLM */
-	if ((file->f_flags & O_DIRECT) || !get_fuse_conn(file_inode(file))->dlm)
+	if ((ff->open_flags & FOPEN_DIRECT_IO) || !ff->fm->fc->dlm)
 		return true;
 
-	return !fuse_range_lock_overtaken(fi, rlock) &&
-	       fuse_dlm_lock_is_held(fi, pos, len, mode);
+	if (!fuse_range_lock_overtaken(fi, rlock) &&
+	    fuse_dlm_lock_is_held(fi, pos, len, mode)) {
+		atomic_set(&fi->fault_stale, 0);
+		return true;
+	}
+
+	/* A fault that starts over leaves no other trace of being stuck */
+	stale = atomic_inc_return(&fi->fault_stale);
+	if ((stale % 1024) == 0)
+		pr_warn_ratelimited("fuse: fault READs overtaken by invalidations, nodeid %llu pos %lld: %d in a row\n",
+				    fi->nodeid, pos, stale);
+	return false;
 }
 
 static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
