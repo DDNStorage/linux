@@ -128,6 +128,11 @@ struct fuse_range_lock {
 	/* Lifecycle state; see the range lock comment above */
 	enum fuse_range_lock_state state;
 	/*
+	 * An invalidation or truncate worked on an overlapping range since
+	 * fuse_range_lock_mark_init_watch().  Under the tree lock.
+	 */
+	bool overtaken;
+	/*
 	 * Task that acquired the range.  Ranges held by the same task never
 	 * conflict with each other: the only way a task acquires a range
 	 * overlapping its own is re-entering through the page fault path
@@ -171,6 +176,18 @@ bool fuse_range_lock_try_acquire_init(struct fuse_inode *inode,
 				      struct fuse_range_lock *lock,
 				      uint64_t start, uint64_t end,
 				      enum fuse_range_lock_mode mode);
+
+/*
+ * fuse_range_lock_mark_init(), and start to watch for an invalidation or
+ * truncate of an overlapping range, which an INIT range does not hold off.
+ * One that is under way counts too.  fuse_range_lock_overtaken() tells
+ * whether there was one; call it with the range LOCKED again, so that none
+ * can follow before the caller is done.
+ */
+void fuse_range_lock_mark_init_watch(struct fuse_inode *inode,
+				     struct fuse_range_lock *lock);
+bool fuse_range_lock_overtaken(struct fuse_inode *inode,
+			       struct fuse_range_lock *lock);
 
 /*
  * Move a range lock reserved by fuse_range_lock_acquire_init() from

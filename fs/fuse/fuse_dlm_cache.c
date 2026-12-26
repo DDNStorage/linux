@@ -1333,6 +1333,7 @@ static bool fuse_range_try_lock_init(struct fuse_range_lock_tree *tree,
 	conflict = fuse_range_conflicts(tree, lock, false);
 	if (!conflict) {
 		lock->state = FUSE_RANGE_LOCK_INIT;
+		lock->overtaken = false;
 		fuse_range_it_insert(lock, &tree->root);
 	}
 
@@ -1362,7 +1363,16 @@ static bool fuse_range_try_lock_locked(struct fuse_range_lock_tree *tree,
 
 	conflict = fuse_range_conflicts(tree, lock, true);
 	if (!conflict) {
+		struct fuse_range_lock *cur;
+
+		/* What overlaps now is in INIT state: tell its holder */
+		for (cur = fuse_range_it_iter_first(&tree->root, lock->start,
+						    lock->end); cur;
+		     cur = fuse_range_it_iter_next(cur, lock->start, lock->end))
+			cur->overtaken = true;
+
 		lock->state = FUSE_RANGE_LOCK_LOCKED;
+		lock->overtaken = false;
 		fuse_range_it_insert(lock, &tree->root);
 	}
 
@@ -1546,6 +1556,49 @@ void fuse_range_lock_mark_init(struct fuse_inode *inode,
 	spin_unlock(&tree->lock);
 
 	wake_up_all(&tree->waitq);
+}
+
+/**
+ * fuse_range_lock_mark_init_watch - Move a range lock back to INIT state and
+ * watch for an invalidation that overtakes it
+ * @inode: The redfs inode
+ * @lock: The range lock, in any state
+ *
+ * Never blocks.  A holder of an overlapping READY or LOCKED range may have
+ * been let in while @lock was in INIT state before, and may finish after this
+ * call without passing fuse_range_try_lock_locked() again, so it counts as
+ * having overtaken @lock.
+ */
+void fuse_range_lock_mark_init_watch(struct fuse_inode *inode,
+				     struct fuse_range_lock *lock)
+{
+	struct fuse_range_lock_tree *tree = &inode->io_range_lock;
+
+	spin_lock(&tree->lock);
+	lock->state = FUSE_RANGE_LOCK_INIT;
+	lock->overtaken = fuse_range_conflicts(tree, lock, true);
+	spin_unlock(&tree->lock);
+
+	wake_up_all(&tree->waitq);
+}
+
+/**
+ * fuse_range_lock_overtaken - Whether an invalidation or truncate of an
+ * overlapping range ran since fuse_range_lock_mark_init_watch()
+ * @inode: The redfs inode
+ * @lock: The range lock, LOCKED again
+ */
+bool fuse_range_lock_overtaken(struct fuse_inode *inode,
+			       struct fuse_range_lock *lock)
+{
+	struct fuse_range_lock_tree *tree = &inode->io_range_lock;
+	bool overtaken;
+
+	spin_lock(&tree->lock);
+	overtaken = lock->overtaken;
+	spin_unlock(&tree->lock);
+
+	return overtaken;
 }
 
 /**
