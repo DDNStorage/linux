@@ -1464,6 +1464,56 @@ static int fuse_do_readfolio(struct file *file, struct folio *folio,
 	return 0;
 }
 
+/*
+ * Fill the pages of a large folio that are not uptodate yet.  The others may
+ * be dirty and must not be read over.  The reader's grant may end inside the
+ * folio, and a page that goes uptodate without a grant is one the server does
+ * not invalidate when another node writes it.  So when a missing page is not
+ * covered, drop the folio and let the caller retry: the retry fills single
+ * pages.  Called with the folio locked; on AOP_TRUNCATED_PAGE it is unlocked
+ * by the caller, fuse_read_folio().
+ */
+static int fuse_launder_folio(struct folio *folio);
+static int fuse_fill_large_folio(struct file *file, struct folio *folio)
+{
+	struct address_space *mapping = folio->mapping;
+	struct inode *inode = mapping->host;
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	size_t size = folio_size(folio), off = 0;
+	int err;
+
+	while (off < size) {
+		size_t end;
+
+		if (iomap_is_partially_uptodate(folio, off, PAGE_SIZE)) {
+			off += PAGE_SIZE;
+			continue;
+		}
+		for (end = off + PAGE_SIZE; end < size; end += PAGE_SIZE)
+			if (iomap_is_partially_uptodate(folio, end, PAGE_SIZE))
+				break;
+		if (fc->dlm && fc->writeback_cache &&
+		    !fuse_dlm_lock_is_held(fi, folio_pos(folio) + off,
+					    end - off, FUSE_PAGE_LOCK_READ))
+			goto drop;
+		err = fuse_do_readfolio(file, folio, off, end - off);
+		if (err)
+			return err;
+		off = end;
+	}
+	folio_mark_uptodate(folio);
+	return 0;
+
+drop:
+	folio_wait_writeback(folio);
+	err = fuse_launder_folio(folio);
+	if (err)
+		return err;
+	generic_error_remove_folio(mapping, folio);
+	return AOP_TRUNCATED_PAGE;
+}
+
 static int fuse_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
@@ -1472,6 +1522,12 @@ static int fuse_read_folio(struct file *file, struct folio *folio)
 	err = -EIO;
 	if (fuse_is_bad(inode))
 		goto out;
+
+	if (folio_test_large(folio)) {
+		err = fuse_fill_large_folio(file, folio);
+		fuse_invalidate_atime(inode);
+		goto out;
+	}
 
 	err = fuse_do_readfolio(file, folio, 0, folio_size(folio));
 	if (!err)
@@ -1719,6 +1775,12 @@ static void fuse_readahead(struct readahead_control *rac)
 			break;
 	}
 	if (folio) {
+		/*
+		 * Left in the cache, a folio the grant ends in would be
+		 * filled whole by the next read.
+		 */
+		if (uncovered && folio_test_large(folio))
+			generic_error_remove_folio(rac->mapping, folio);
 		folio_end_read(folio, false);
 		folio_put(folio);
 	}
@@ -5191,8 +5253,50 @@ static vm_fault_t fuse_page_mkwrite(struct vm_fault *vmf)
 		return VM_FAULT_NOPAGE;
 	}
 
+	if (folio_test_large(folio) &&
+	    fm->fc->writeback_cache && fm->fc->dlm) {
+		/* Refault: fuse_filemap_fault() replaces the folio */
+		folio_unlock(folio);
+		unmap_mapping_pages(inode->i_mapping, vmf->pgoff, 1, false);
+		return VM_FAULT_NOPAGE;
+	}
+
 	fuse_wait_on_folio_writeback(inode, folio);
 	return VM_FAULT_LOCKED;
+}
+
+/*
+ * A fault cannot use a large folio that is not uptodate, as it fills single
+ * pages (fuse_fault_install_folio()), nor any large folio in a shared
+ * writable mapping: a store dirties the whole folio, while the grant and the
+ * range lock of the fault cover the pages around the faulted one only.
+ */
+static bool fuse_fault_large_folio(struct inode *inode, pgoff_t index,
+				   bool shared_write, bool drop)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct folio *folio;
+	pgoff_t first, last;
+	bool bad;
+
+	folio = filemap_get_folio(mapping, index);
+	if (IS_ERR(folio))
+		return false;
+	bad = folio_test_large(folio) &&
+	      (shared_write || !folio_test_uptodate(folio));
+	first = folio->index;
+	last = first + folio_nr_pages(folio) - 1;
+	folio_put(folio);
+
+	if (bad && drop) {
+		loff_t start = (loff_t)first << PAGE_SHIFT;
+		loff_t end = ((loff_t)(last + 1) << PAGE_SHIFT) - 1;
+
+		filemap_fdatawrite_range(mapping, start, end);
+		filemap_fdatawait_range_keep_errors(mapping, start, end);
+		invalidate_inode_pages2_range(mapping, first, last);
+	}
+	return bad;
 }
 
 /*
@@ -5539,7 +5643,10 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 						     range_mode)) {
 			if (fuse_range_lock_try_mark_locked(fi, &rlock) &&
 			    fuse_dlm_lock_is_held(fi, pos, PAGE_SIZE, mode) &&
-			    !fuse_fault_needs_read(inode, vmf->pgoff)) {
+			    !fuse_fault_needs_read(inode, vmf->pgoff) &&
+			    !fuse_fault_large_folio(inode, vmf->pgoff,
+						    mode == FUSE_PAGE_LOCK_WRITE,
+						    false)) {
 				ret = filemap_fault(vmf);
 				fuse_range_lock_release(fi, &rlock);
 				return ret;
@@ -5606,6 +5713,8 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 
 			file = get_file(file);
 			release_fault_lock(vmf);
+			fuse_fault_large_folio(inode, vmf->pgoff,
+					       mode == FUSE_PAGE_LOCK_WRITE, true);
 
 			err = fuse_range_lock_acquire_init(fi, &rlock, bpos,
 							   bpos + blen - 1,
@@ -5719,6 +5828,8 @@ static vm_fault_t fuse_filemap_fault(struct vm_fault *vmf)
 		 * writeback does not take); any error, -EDQUOT included,
 		 * is SIGBUS.
 		 */
+		fuse_fault_large_folio(inode, vmf->pgoff,
+				       mode == FUSE_PAGE_LOCK_WRITE, true);
 		err = fuse_range_lock_acquire_init(fi, &rlock, bpos,
 						   bpos + blen - 1,
 						   range_mode);
@@ -5874,7 +5985,7 @@ static int fuse_file_mmap(struct file *file, struct vm_area_struct *vma)
 	struct fuse_file *ff = file->private_data;
 	struct fuse_conn *fc = ff->fm->fc;
 	struct inode *inode = file_inode(file);
-	int rc;
+	int rc, bit;
 
 	/* DAX mmap is superior to direct_io mmap */
 	if (FUSE_IS_DAX(inode))
@@ -5962,10 +6073,19 @@ static int fuse_file_mmap(struct file *file, struct vm_area_struct *vma)
 
 	file_accessed(file);
 	if (fc->writeback_cache && fc->dlm &&
-	    (vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE))
+	    (vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_MAYWRITE)) {
+		/*
+		 * Single pages from here on, for as long as the inode is
+		 * cached.  The minimum order is 0, so any value the maximum
+		 * passes through while its bits are cleared is valid.
+		 */
+		for (bit = 0; bit < AS_FOLIO_ORDER_BITS; bit++)
+			clear_bit(AS_FOLIO_ORDER_MAX + bit,
+				  &inode->i_mapping->flags);
 		vma->vm_ops = &fuse_file_wb_dlm_vm_ops;
-	else
+	} else {
 		vma->vm_ops = &fuse_file_vm_ops;
+	}
 	return 0;
 }
 
