@@ -1463,10 +1463,12 @@ struct fuse_dlm_lock_lease_out {
  * struct fuse_quota_admit_in - FUSE_QUOTA_ADMIT request
  * @flags:	FUSE_QADMIT_RENEW: renewal of an expired lease or a background
  *		renewal, sent after starting writeback of the lease's linked
- *		inodes; without it, a first admission of an inode whose write
- *		grant is cached;
+ *		inodes that were extended since their last writeback, or of
+ *		all of them if the server reports no TSD TTL; without it, a
+ *		first admission of an inode whose write grant is cached;
  *		FUSE_QADMIT_TSD: with FUSE_QADMIT_RENEW, refresh the TSD
- *		voucher too; ignored without FUSE_QADMIT_RENEW
+ *		voucher too, unless it is still fresh; ignored without
+ *		FUSE_QADMIT_RENEW
  * @reserved:	0
  */
 struct fuse_quota_admit_in {
@@ -1476,7 +1478,7 @@ struct fuse_quota_admit_in {
 
 /* The admit renews a lease; redfsd refreshes the voucher that decides it */
 #define FUSE_QADMIT_RENEW	(1 << 0)
-/* With FUSE_QADMIT_RENEW: refresh the TSD voucher too */
+/* With FUSE_QADMIT_RENEW: refresh the TSD voucher too, unless still fresh */
 #define FUSE_QADMIT_TSD	(1 << 1)
 
 /*
