@@ -716,7 +716,9 @@ static unsigned long fuse_qlease_spread_renew(unsigned long when)
  * from its TTL. redfsd refreshes TSD on its own, so the TTL can shrink as the
  * space fills without a renewal that asked for TSD, and the flush that reports
  * physical usage has to come sooner with it: a queued one moves. A reply that
- * repeats the voucher only carries less time left and leaves the period alone.
+ * repeats the voucher only carries less time left and leaves the period alone,
+ * unless no period is set yet: a lease filled before redfsd reported a TSD TTL
+ * would otherwise run the full flush every 100 ms.
  */
 static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 				    const struct fuse_quota_lease *ql,
@@ -753,10 +755,6 @@ static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 		tsd = fuse_qlease_half_apply(&l->tsd, newer, rejected, ttl,
 					      revive_tsd);
 	}
-	/*
-	 * Also the first TTL reported, for a voucher the lease already has: a
-	 * period of 0 would run the full flush every 100 ms.
-	 */
 	if (ql->tsd_ttl_ms > 0 && ((tsd && tsd_newer) || !l->flush_period)) {
 		l->flush_period = fuse_qlease_ttl(ql->tsd_ttl_ms);
 		if (l->written)
