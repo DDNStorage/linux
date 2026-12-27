@@ -753,7 +753,11 @@ static bool fuse_qlease_apply_part(struct fuse_qlease *l,
 		tsd = fuse_qlease_half_apply(&l->tsd, newer, rejected, ttl,
 					      revive_tsd);
 	}
-	if (tsd && tsd_newer && ql->tsd_ttl_ms > 0) {
+	/*
+	 * Also the first TTL reported, for a voucher the lease already has: a
+	 * period of 0 would run the full flush every 100 ms.
+	 */
+	if (ql->tsd_ttl_ms > 0 && ((tsd && tsd_newer) || !l->flush_period)) {
 		l->flush_period = fuse_qlease_ttl(ql->tsd_ttl_ms);
 		if (l->written)
 			fuse_qlease_arm_flush(l);
